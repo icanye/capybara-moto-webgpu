@@ -77,6 +77,8 @@ export class GameController {
   private matchFinished = false;
   private hitstopTimer = 0;
   private cameraShakeIntensity = 0;
+  private cameraNeedsSnap = true;
+  private lastOrbitPlayerPos = new THREE.Vector3();
   private latestBanner: TakedownBannerEvent | null = null;
 
   // Optional custom imported meshes for player slot
@@ -164,6 +166,7 @@ export class GameController {
     this.environment.setMode(nextMode);
     this.environment.resetOrbs();
     this.rebuildRacers();
+    this.cameraNeedsSnap = true;
   }
 
   public setPlayerCharacter(id: CharacterId, clearCustom = false): void {
@@ -305,8 +308,36 @@ export class GameController {
     const shakeY = (Math.random() - 0.5) * this.cameraShakeIntensity;
 
     if (this.cameraMode === 'orbit') {
+      const forwardX = Math.sin(player.heading);
+      const forwardZ = Math.cos(player.heading);
+      const rightX = Math.cos(player.heading);
+      const rightZ = -Math.sin(player.heading);
+
+      if (this.cameraNeedsSnap) {
+        // Place camera at a heroic 3/4 front-side showcase angle right beside Capybara + Motorcycle
+        camera.position.set(
+          player.x + forwardX * 4.2 + rightX * 3.8,
+          player.y + 2.35,
+          player.z + forwardZ * 4.2 + rightZ * 3.8
+        );
+        if (orbitTarget) {
+          orbitTarget.set(player.x, player.y + 1.1, player.z);
+        }
+        camera.lookAt(player.x, player.y + 1.1, player.z);
+        this.lastOrbitPlayerPos.set(player.x, player.y, player.z);
+        this.cameraNeedsSnap = false;
+        return;
+      }
+
+      // Translate camera along with the cruising rider so user can orbit 360° smoothly
+      const dx = player.x - this.lastOrbitPlayerPos.x;
+      const dz = player.z - this.lastOrbitPlayerPos.z;
+      camera.position.x += dx;
+      camera.position.z += dz;
+      this.lastOrbitPlayerPos.set(player.x, player.y, player.z);
+
       if (orbitTarget) {
-        orbitTarget.lerp(new THREE.Vector3(player.x, player.y + 1.15, player.z), 0.14);
+        orbitTarget.set(player.x, player.y + 1.1, player.z);
       }
       return;
     }

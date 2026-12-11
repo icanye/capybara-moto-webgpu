@@ -34,8 +34,8 @@ export interface TrackWaypoint {
 }
 
 /**
- * Builds the Coastal Highway Racing Circuit (12 checkpoints, 6 boost pads)
- * and the Octagonal Neon Takedown Arena (4 buffer pillars, 8 respawning nitro orbs).
+ * Builds the photorealistic textured Coastal Highway Circuit (12 checkpoints, 6 boost pads,
+ * palm trees, curbs, coastal rocks, animated ocean) and the Octagonal Neon Takedown Arena.
  */
 export class EnvironmentBuilder {
   public readonly trackGroup = new THREE.Group();
@@ -52,6 +52,7 @@ export class EnvironmentBuilder {
   public readonly energyOrbs: EnergyOrbData[] = [];
 
   private readonly pbr: PbrTextureFactory;
+  private oceanTexture: THREE.Texture | null = null;
 
   constructor(pbr: PbrTextureFactory) {
     this.pbr = pbr;
@@ -75,8 +76,7 @@ export class EnvironmentBuilder {
   }
 
   public getTrackPoint(t: number): { x: number; z: number; heading: number } {
-    const angle = ((t % 1) + 1) % 1 * Math.PI * 2;
-    // Slight coastal S-bend modulation on an oval circuit
+    const angle = (((t % 1) + 1) % 1) * Math.PI * 2;
     const mod = 1 + 0.1 * Math.sin(angle * 2);
     const x = Math.cos(angle) * this.trackRadiusX * mod;
     const z = Math.sin(angle) * this.trackRadiusZ;
@@ -92,6 +92,11 @@ export class EnvironmentBuilder {
   }
 
   public update(dt: number, elapsedSec: number): void {
+    if (this.oceanTexture) {
+      this.oceanTexture.offset.x = (elapsedSec * 0.015) % 1;
+      this.oceanTexture.offset.y = (elapsedSec * 0.009) % 1;
+    }
+
     for (const orb of this.energyOrbs) {
       if (!orb.active) {
         orb.respawnTimer -= dt;
@@ -117,10 +122,23 @@ export class EnvironmentBuilder {
   private buildCoastalTrack(): void {
     const asphaltMat = this.pbr.createPhysicalMaterial('asphalt_road', {
       name: 'Coastal_AsphaltRoad',
+      externalAlbedoUrl: './textures/asphalt_road.jpg',
+      repeatX: 1,
+      repeatY: 1,
     });
     const guardrailMat = this.pbr.createPhysicalMaterial('brushed_metal', {
       name: 'Coastal_Guardrail',
-      colorHex: 0xd0d7de,
+      colorHex: 0xdde3ea,
+    });
+    const curbRedMat = new THREE.MeshStandardMaterial({
+      name: 'Coastal_CurbRed',
+      color: 0xd92638,
+      roughness: 0.72,
+    });
+    const curbWhiteMat = new THREE.MeshStandardMaterial({
+      name: 'Coastal_CurbWhite',
+      color: 0xf4f6f8,
+      roughness: 0.72,
     });
     const boostMat = this.pbr.createPhysicalMaterial('neon_panel', {
       name: 'Coastal_BoostPad',
@@ -130,37 +148,53 @@ export class EnvironmentBuilder {
     boostMat.userData.isNeonEmissive = true;
     boostMat.userData.baseEmissiveIntensity = 2.2;
 
-    // Ocean plane
+    // Photorealistic sparkling turquoise Ocean Plane
+    this.oceanTexture = this.pbr.loadExternalTexture('./textures/ocean_water.jpg', {
+      repeatX: 48,
+      repeatY: 48,
+      isColor: true,
+      anisotropy: 8,
+    });
     const oceanMat = new THREE.MeshPhysicalMaterial({
       name: 'Coastal_Ocean',
-      color: 0x0b7fab,
-      roughness: 0.14,
-      metalness: 0.1,
-      clearcoat: 0.9,
-      clearcoatRoughness: 0.12,
+      color: this.oceanTexture ? 0xffffff : 0x1694bd,
+      map: this.oceanTexture ?? undefined,
+      roughness: 0.2,
+      metalness: 0.08,
+      clearcoat: 0.85,
+      clearcoatRoughness: 0.14,
     });
-    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(1400, 1400), oceanMat);
+    const ocean = new THREE.Mesh(new THREE.PlaneGeometry(1600, 1600), oceanMat);
     ocean.name = 'CoastalOcean';
     ocean.rotation.x = -Math.PI / 2;
-    ocean.position.y = -0.35;
+    ocean.position.y = -0.55;
     ocean.receiveShadow = true;
     this.trackGroup.add(ocean);
 
-    // Coastal island ground
-    const sandMat = new THREE.MeshStandardMaterial({
-      name: 'Coastal_Sand',
-      color: 0xd8c39e,
-      roughness: 0.92,
+    // Photorealistic Coastal Beach Sand & Grass Island
+    const terrainTex = this.pbr.loadExternalTexture('./textures/coastal_terrain.jpg', {
+      repeatX: 28,
+      repeatY: 28,
+      isColor: true,
+      anisotropy: 8,
     });
-    const island = new THREE.Mesh(new THREE.CylinderGeometry(165, 185, 0.5, 48), sandMat);
-    island.position.y = -0.26;
+    const sandMat = new THREE.MeshStandardMaterial({
+      name: 'Coastal_Terrain',
+      color: terrainTex ? 0xffffff : 0xd9c298,
+      map: terrainTex ?? undefined,
+      roughness: 0.92,
+      metalness: 0.0,
+    });
+    const island = new THREE.Mesh(new THREE.CylinderGeometry(168, 195, 0.75, 56), sandMat);
+    island.position.y = -0.42;
     island.receiveShadow = true;
     this.trackGroup.add(island);
 
-    // Build road segments & 12 checkpoints
+    // Road segments, striped racing curbs, guardrails & 12 checkpoints
     const segmentCount = 96;
-    const segGeo = new THREE.BoxGeometry(this.trackWidth, 0.24, 9.2);
-    const railGeo = new THREE.BoxGeometry(0.45, 0.95, 9.2);
+    const segGeo = new THREE.BoxGeometry(this.trackWidth, 0.24, 9.4);
+    const curbGeo = new THREE.BoxGeometry(0.95, 0.28, 9.4);
+    const railGeo = new THREE.BoxGeometry(0.35, 0.85, 9.4);
 
     for (let i = 0; i < segmentCount; i++) {
       const t = i / segmentCount;
@@ -172,20 +206,33 @@ export class EnvironmentBuilder {
       seg.receiveShadow = true;
       this.trackGroup.add(seg);
 
-      // Outer & inner guardrails
       const cosH = Math.cos(pt.heading);
       const sinH = Math.sin(pt.heading);
-      const halfW = this.trackWidth * 0.52;
+      const curbOffset = this.trackWidth * 0.5 + 0.45;
+      const railOffset = this.trackWidth * 0.5 + 1.1;
+      const curbMat = i % 2 === 0 ? curbRedMat : curbWhiteMat;
 
+      // Striped racing curbs
+      const leftCurb = new THREE.Mesh(curbGeo, curbMat);
+      leftCurb.position.set(pt.x - cosH * curbOffset, 0.02, pt.z + sinH * curbOffset);
+      leftCurb.rotation.y = pt.heading;
+      leftCurb.receiveShadow = true;
+
+      const rightCurb = new THREE.Mesh(curbGeo, curbMat);
+      rightCurb.position.set(pt.x + cosH * curbOffset, 0.02, pt.z - sinH * curbOffset);
+      rightCurb.rotation.y = pt.heading;
+      rightCurb.receiveShadow = true;
+      this.trackGroup.add(leftCurb, rightCurb);
+
+      // Metallic guardrails
       const leftRail = new THREE.Mesh(railGeo, guardrailMat);
-      leftRail.position.set(pt.x - cosH * halfW, 0.45, pt.z + sinH * halfW);
+      leftRail.position.set(pt.x - cosH * railOffset, 0.44, pt.z + sinH * railOffset);
       leftRail.rotation.y = pt.heading;
-      this.trackGroup.add(leftRail);
 
       const rightRail = new THREE.Mesh(railGeo, guardrailMat);
-      rightRail.position.set(pt.x + cosH * halfW, 0.45, pt.z - sinH * halfW);
+      rightRail.position.set(pt.x + cosH * railOffset, 0.44, pt.z - sinH * railOffset);
       rightRail.rotation.y = pt.heading;
-      this.trackGroup.add(rightRail);
+      this.trackGroup.add(leftRail, rightRail);
 
       // 12 evenly spaced checkpoints
       if (i % 8 === 0) {
@@ -193,25 +240,34 @@ export class EnvironmentBuilder {
       }
     }
 
-    // Start/Finish Arch
+    // Coastal Palm Trees & Boulders along the highway
+    this.buildCoastalScenery();
+
+    // Clean Racing Start/Finish Arch
     const startPt = this.getTrackPoint(0);
     const archGroup = new THREE.Group();
     archGroup.position.set(startPt.x, 0, startPt.z);
     archGroup.rotation.y = startPt.heading;
 
-    const archPillarMat = this.pbr.createPhysicalMaterial('neon_panel', {
-      name: 'StartArch_Neon',
-      colorHex: 0xffbe0b,
-      emissiveIntensity: 1.8,
+    const archMetalMat = this.pbr.createPhysicalMaterial('brushed_metal', {
+      name: 'StartArch_Metal',
+      colorHex: 0xe2e8f0,
     });
-    archPillarMat.userData.isNeonEmissive = true;
-    archPillarMat.userData.baseEmissiveIntensity = 1.8;
+    const bannerMat = new THREE.MeshStandardMaterial({
+      name: 'StartArch_Banner',
+      color: 0xffbe0b,
+      emissive: 0xff9f1c,
+      emissiveIntensity: 0.45,
+      roughness: 0.35,
+    });
+    bannerMat.userData.isNeonEmissive = true;
+    bannerMat.userData.baseEmissiveIntensity = 0.45;
 
-    const leftPost = new THREE.Mesh(new THREE.BoxGeometry(0.9, 8, 0.9), archPillarMat);
-    leftPost.position.set(-this.trackWidth * 0.54, 4, 0);
+    const leftPost = new THREE.Mesh(new THREE.CylinderGeometry(0.42, 0.5, 8.2, 12), archMetalMat);
+    leftPost.position.set(-this.trackWidth * 0.58, 4.1, 0);
     const rightPost = leftPost.clone();
-    rightPost.position.x = this.trackWidth * 0.54;
-    const banner = new THREE.Mesh(new THREE.BoxGeometry(this.trackWidth * 1.12, 1.3, 0.7), archPillarMat);
+    rightPost.position.x = this.trackWidth * 0.58;
+    const banner = new THREE.Mesh(new THREE.BoxGeometry(this.trackWidth * 1.24, 1.35, 0.6), bannerMat);
     banner.position.set(0, 7.6, 0);
     archGroup.add(leftPost, rightPost, banner);
     this.trackGroup.add(archGroup);
@@ -237,9 +293,81 @@ export class EnvironmentBuilder {
     }
   }
 
+  private buildCoastalScenery(): void {
+    const trunkMat = new THREE.MeshStandardMaterial({
+      name: 'Palm_Trunk',
+      color: 0x8b6240,
+      roughness: 0.9,
+    });
+    const frondMat = new THREE.MeshStandardMaterial({
+      name: 'Palm_Fronds',
+      color: 0x2f8f46,
+      roughness: 0.72,
+    });
+    const rockMat = new THREE.MeshStandardMaterial({
+      name: 'Coastal_Boulder',
+      color: 0x8c877d,
+      roughness: 0.92,
+    });
+
+    const createPalmTree = (x: number, z: number, scale: number, rotY: number) => {
+      const tree = new THREE.Group();
+      tree.position.set(x, -0.05, z);
+      tree.rotation.y = rotY;
+      tree.scale.setScalar(scale);
+
+      const trunk = new THREE.Mesh(new THREE.CylinderGeometry(0.22, 0.42, 7.2, 8), trunkMat);
+      trunk.position.y = 3.6;
+      trunk.rotation.z = 0.08;
+      trunk.castShadow = true;
+      tree.add(trunk);
+
+      const crown = new THREE.Group();
+      crown.position.set(-0.3, 7.1, 0);
+      for (let f = 0; f < 6; f++) {
+        const a = (f / 6) * Math.PI * 2;
+        const frond = new THREE.Mesh(new THREE.ConeGeometry(0.75, 3.6, 5), frondMat);
+        frond.position.set(Math.cos(a) * 1.4, -0.2, Math.sin(a) * 1.4);
+        frond.rotation.z = -Math.PI * 0.42;
+        frond.rotation.y = -a;
+        crown.add(frond);
+      }
+      tree.add(crown);
+      this.trackGroup.add(tree);
+    };
+
+    // 32 coastal palm trees flanking the highway
+    for (let i = 0; i < 32; i++) {
+      const t = i / 32;
+      const pt = this.getTrackPoint(t);
+      const side = i % 2 === 0 ? 1 : -1;
+      const offset = this.trackWidth * 0.5 + 7.5 + (i % 3) * 3.5;
+      const px = pt.x + Math.cos(pt.heading) * offset * side;
+      const pz = pt.z - Math.sin(pt.heading) * offset * side;
+      createPalmTree(px, pz, 0.9 + (i % 4) * 0.16, i * 1.3);
+    }
+
+    // 16 coastal boulders
+    const rockGeo = new THREE.DodecahedronGeometry(2.4, 1);
+    for (let i = 0; i < 16; i++) {
+      const a = (i / 16) * Math.PI * 2 + 0.2;
+      const r = 148 + (i % 3) * 8;
+      const rock = new THREE.Mesh(rockGeo, rockMat);
+      rock.position.set(Math.cos(a) * r, 0.6, Math.sin(a) * r);
+      rock.scale.set(1.3, 0.7 + (i % 3) * 0.25, 1.1);
+      rock.rotation.set(i * 0.4, i * 0.9, 0);
+      rock.castShadow = true;
+      rock.receiveShadow = true;
+      this.trackGroup.add(rock);
+    }
+  }
+
   private buildTakedownArena(): void {
     const floorMat = this.pbr.createPhysicalMaterial('asphalt_road', {
       name: 'Arena_AsphaltFloor',
+      externalAlbedoUrl: './textures/arena_neon_floor.jpg',
+      repeatX: 8,
+      repeatY: 8,
     });
     const wallMat = this.pbr.createPhysicalMaterial('neon_panel', {
       name: 'Arena_NeonWall',
@@ -265,7 +393,7 @@ export class EnvironmentBuilder {
     orbMat.userData.isNeonEmissive = true;
     orbMat.userData.baseEmissiveIntensity = 2.8;
 
-    // Octagonal floor
+    // Octagonal textured floor
     const floor = new THREE.Mesh(
       new THREE.CylinderGeometry(this.arenaRadius + 2, this.arenaRadius + 3, 0.6, 8),
       floorMat

@@ -85,6 +85,11 @@ async function bootstrap(): Promise<void> {
     const inputState = input.poll();
     controller.step(dt, inputState);
 
+    const playerState = controller.getPlayerRig()?.state;
+    if (playerState) {
+      rendererEngine.updateFocusPosition(playerState.x, playerState.z);
+    }
+
     if (rendererEngine.controls) {
       rendererEngine.controls.enabled = controller.getCameraMode() === 'orbit';
       controller.updateCamera(rendererEngine.camera, rendererEngine.controls.target);
