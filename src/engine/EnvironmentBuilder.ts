@@ -189,7 +189,8 @@ export class EnvironmentBuilder {
   private routeOutlineCache: Array<{ x: number; z: number }> = [];
 
   private readonly pbr: PbrTextureFactory;
-  private readonly tslContext: TslGpuContext | null;
+  private tslContext: TslGpuContext | null;
+  private oceanMesh: THREE.Mesh | null = null;
   private oceanUniforms: OceanUniformSet | null = null;
   private roadMat: THREE.MeshPhysicalMaterial | null = null;
   private boostPadMat: THREE.MeshStandardMaterial | null = null;
@@ -225,12 +226,27 @@ export class EnvironmentBuilder {
     this.waypoints.length = 0;
     this.boostPads.length = 0;
     this.lighthouseBeam = null;
+    this.oceanMesh = null;
     this.oceanUniforms = null;
     this.roadMat = null;
     this.boostPadMat = null;
 
     this.buildCoastalTrack(routeId);
     this.applyScenePreset(this.currentPresetId);
+  }
+
+  public downgradeToWebGL2(): void {
+    this.tslContext = null;
+    if (this.oceanMesh) {
+      const oldMat = this.oceanMesh.material as THREE.Material;
+      this.oceanMesh.material = this.createOceanMaterial();
+      try {
+        oldMat.dispose();
+      } catch {
+        // Guard against WebGPURenderer Nodes.delete if backend already tore down
+      }
+      this.applyScenePreset(this.currentPresetId);
+    }
   }
 
   public attachToScene(scene: THREE.Scene): void {
@@ -385,7 +401,7 @@ export class EnvironmentBuilder {
       const L = normalize(uSunDir);
 
       const ndotv = clamp(dot(N, V), 0.0, 1.0);
-      const fresnel = add(0.04, mul(0.96, pow(sub(1.0, ndotv), 4.0)));
+      const fresnel = add(0.04, mul(0.96, pow(max(sub(1.0, ndotv), 0.0001), 4.0)));
 
       const distFromCenter = length(vec3(wx, 0.0, mul(wz, 1.25)));
       const shoreFactor = smoothstep(138.0, 215.0, distFromCenter);
@@ -394,13 +410,14 @@ export class EnvironmentBuilder {
       const R = reflect(mul(V, -1.0), N);
       const baseCol = mix(waterBase, uSkyColor, clamp(mul(fresnel, 0.88), 0.0, 0.92));
 
-      const rdotl = max(dot(R, L), 0.0);
+      const rdotl = max(dot(R, L), 0.0001);
       const specBroad = mul(pow(rdotl, 22.0), 0.56);
       const specSharp = mul(pow(rdotl, 170.0), 2.35);
       const litWater = add(baseCol, mul(uSunColor, add(specBroad, specSharp)));
 
       const camDist = length(sub(cameraPosition, positionWorld));
-      const fogAmount = clamp(sub(1.0, exp(mul(mul(camDist, uFogDensity), mul(camDist, uFogDensity), -1.0))), 0.0, 1.0);
+      const fogDist = mul(camDist, uFogDensity);
+      const fogAmount = clamp(sub(1.0, exp(mul(mul(fogDist, fogDist), -1.0))), 0.0, 1.0);
       const finalCol = mix(litWater, uFogColor, fogAmount);
 
       const nodeMat = new this.tslContext.MeshBasicNodeMaterial({ fog: false });
@@ -453,6 +470,7 @@ export class EnvironmentBuilder {
     ocean.name = 'CoastalOceanShaderPlane';
     ocean.rotation.x = -Math.PI / 2;
     ocean.position.y = -2.0;
+    this.oceanMesh = ocean;
     this.trackGroup.add(ocean);
 
     // 2. Sculpted Coastal Island Terrain matched organically to active route contour
@@ -594,9 +612,6 @@ export class EnvironmentBuilder {
       roughness: 0.25,
       metalness: 0.15,
       transparent: Boolean(boostTex),
-      polygonOffset: true,
-      polygonOffsetFactor: -2,
-      polygonOffsetUnits: -2,
     });
     this.boostPadMat.userData.isNeonEmissive = true;
     this.boostPadMat.userData.baseEmissiveIntensity = 1.35;

@@ -571,7 +571,7 @@ export class PbrTextureFactory {
       sheen: isFur ? 0.48 : 0.0,
       sheenRoughness: isFur ? 0.72 : 0.5,
       sheenColor: isFur ? new THREE.Color(0xfff1dc) : new THREE.Color(0x000000),
-      anisotropy: preset === 'brushed_metal' ? 0.65 : 0.0,
+      anisotropy: 0.0,
       envMapIntensity: preset === 'car_paint' ? 1.45 : preset === 'brushed_metal' ? 1.35 : 1.0,
     });
     mat.userData.defaultBundle = bundle;

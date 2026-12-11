@@ -211,8 +211,8 @@ const SKY_FRAGMENT_SHADER = /* glsl */ `
       float c1 = fbm(cloudUv);
       float c2 = fbm(cloudUv * 2.2 - vec2(uTime * 0.006, 0.0));
       float clouds = smoothstep(0.46, 0.79, c1 * 0.7 + c2 * 0.3);
-      float fadeHorizon = smoothstep(0.015, 0.18, h) * smoothstep(0.95, 0.35, h);
-      vec3 litCloud = mix(uCloudTint * 0.76, uSunColor * 1.15, pow(sunDot, 3.0) * 0.75 + 0.15);
+      float fadeHorizon = smoothstep(0.015, 0.18, h) * (1.0 - smoothstep(0.35, 0.95, h));
+      vec3 litCloud = mix(uCloudTint * 0.76, uSunColor * 1.15, pow(max(sunDot, 0.0001), 3.0) * 0.75 + 0.15);
       sky = mix(sky, litCloud, clouds * fadeHorizon * 0.64);
     }
 
@@ -262,9 +262,16 @@ export class RendererEngine {
   private skyUniforms: SkyUniformSet;
   private pmremGenerator: THREE.PMREMGenerator | null = null;
   private readonly envCache = new Map<ScenePresetId, THREE.WebGLRenderTarget>();
+  private readonly equirectEnvCache = new Map<ScenePresetId, THREE.DataTexture>();
   private currentPreset: ScenePresetId = DEFAULT_SCENE_PRESET_ID;
   private container: HTMLElement | null = null;
   private contextLost = false;
+  private fallbackTriggered = false;
+  private onBackendFallback: ((backend: 'WebGL2') => void) | null = null;
+
+  public setBackendFallbackHandler(handler: (backend: 'WebGL2') => void): void {
+    this.onBackendFallback = handler;
+  }
 
   constructor() {
     this.scene = new THREE.Scene();
@@ -300,8 +307,19 @@ export class RendererEngine {
     this.scene.add(this.rimLight);
 
     // 4. Default GLSL Atmospheric Sky Dome (upgraded to TSL WGSL node material when WebGPU initializes)
-    const initSky = SKY_PRESET_CONFIGS[DEFAULT_SCENE_PRESET_ID];
-    const glslMat = new THREE.ShaderMaterial({
+    const glslMat = this.createGlslSkyMaterial(DEFAULT_SCENE_PRESET_ID);
+    this.skyUniforms = glslMat.uniforms as unknown as SkyUniformSet;
+
+    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(950, 40, 24), glslMat);
+    this.skyDome.name = 'AtmosphericSkyDome';
+    this.skyDome.frustumCulled = false;
+    this.skyDome.renderOrder = -100;
+    this.scene.add(this.skyDome);
+  }
+
+  private createGlslSkyMaterial(presetId: ScenePresetId): THREE.ShaderMaterial {
+    const initSky = SKY_PRESET_CONFIGS[presetId];
+    return new THREE.ShaderMaterial({
       name: 'AtmosphericSkyDome_GLSL',
       side: THREE.BackSide,
       depthWrite: false,
@@ -321,13 +339,6 @@ export class RendererEngine {
       vertexShader: SKY_VERTEX_SHADER,
       fragmentShader: SKY_FRAGMENT_SHADER,
     });
-    this.skyUniforms = glslMat.uniforms as unknown as SkyUniformSet;
-
-    this.skyDome = new THREE.Mesh(new THREE.SphereGeometry(950, 40, 24), glslMat);
-    this.skyDome.name = 'AtmosphericSkyDome';
-    this.skyDome.frustumCulled = false;
-    this.skyDome.renderOrder = -100;
-    this.scene.add(this.skyDome);
   }
 
   /**
@@ -362,15 +373,50 @@ export class RendererEngine {
 
           const gpuRenderer = new webgpuMod.WebGPURenderer({
             antialias: true,
+            alpha: false,
             powerPreference: 'high-performance',
           });
+
+          // Bridge Three.js core light classes (`three`) into `three/webgpu`'s WeakMap-keyed StandardNodeLibrary
+          // so DirectionalLight, HemisphereLight, PointLight (including RoomEnvironment), etc. light the scene cleanly!
+          const registerLightClass = (
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            nodeClass: any,
+            // eslint-disable-next-line @typescript-eslint/no-explicit-any
+            lightClass: any
+          ) => {
+            if (nodeClass && lightClass && !gpuRenderer.library.getLightNodeClass(lightClass)) {
+              gpuRenderer.library.addLight(nodeClass, lightClass);
+            }
+          };
+          registerLightClass(webgpuMod.DirectionalLightNode, THREE.DirectionalLight);
+          registerLightClass(webgpuMod.HemisphereLightNode, THREE.HemisphereLight);
+          registerLightClass(webgpuMod.PointLightNode, THREE.PointLight);
+          registerLightClass(webgpuMod.AmbientLightNode, THREE.AmbientLight);
+          registerLightClass(webgpuMod.SpotLightNode, THREE.SpotLight);
+          registerLightClass(webgpuMod.RectAreaLightNode, THREE.RectAreaLight);
+
           await gpuRenderer.init();
 
-          gpuRenderer.setSize(width, height);
           gpuRenderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+          gpuRenderer.setSize(width, height);
           gpuRenderer.toneMapping = THREE.ACESFilmicToneMapping;
           gpuRenderer.toneMappingExposure = 1.08;
           gpuRenderer.shadowMap.enabled = true;
+
+          // Monitor real WebGPU device for uncaptured validation errors so no GPU driver can ever black-screen
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          const gpuDevice = (gpuRenderer as any).backend?.device as
+            | {
+                addEventListener?: (type: string, cb: (ev: { error?: { message?: string } }) => void) => void;
+              }
+            | undefined;
+          if (gpuDevice && typeof gpuDevice.addEventListener === 'function') {
+            gpuDevice.addEventListener('uncapturederror', (event) => {
+              console.warn('WebGPU uncaptured error, falling back to WebGL2:', event?.error?.message ?? event);
+              this.fallbackToWebGL2();
+            });
+          }
 
           this.renderer = gpuRenderer as unknown as ActiveRenderer;
           this.backend = 'WebGPU';
@@ -382,13 +428,8 @@ export class RendererEngine {
           // Upgrade Sky Dome to native WGSL TSL Node Material for WebGPURenderer!
           this.upgradeSkyDomeToTsl(this.tslContext);
 
-          // WebGPU PMREMGenerator for cached synchronous IBL environment maps
-          try {
-            // eslint-disable-next-line @typescript-eslint/no-explicit-any
-            this.pmremGenerator = new (webgpuMod.PMREMGenerator as any)(gpuRenderer);
-          } catch {
-            this.pmremGenerator = null;
-          }
+          // On WebGPU, PMREMNode handles equirectangular DataTextures cleanly without RoomEnvironment/fromScene
+          this.pmremGenerator = null;
 
           initializedWebGpu = true;
         }
@@ -399,37 +440,7 @@ export class RendererEngine {
     }
 
     if (!initializedWebGpu) {
-      const glRenderer = new THREE.WebGLRenderer({
-        antialias: !this.isSoftwareGl,
-        powerPreference: 'high-performance',
-        stencil: false,
-      });
-      glRenderer.setSize(width, height);
-      glRenderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
-      glRenderer.outputColorSpace = THREE.SRGBColorSpace;
-      glRenderer.toneMapping = THREE.ACESFilmicToneMapping;
-      glRenderer.toneMappingExposure = 1.08;
-      glRenderer.shadowMap.enabled = true;
-      glRenderer.shadowMap.type = THREE.PCFSoftShadowMap;
-
-      if (this.isSoftwareGl) {
-        this.sunLight.shadow.mapSize.set(1024, 1024);
-      }
-
-      glRenderer.domElement.addEventListener('webglcontextlost', (e) => {
-        e.preventDefault();
-        this.contextLost = true;
-      });
-      glRenderer.domElement.addEventListener('webglcontextrestored', () => {
-        this.contextLost = false;
-        this.envCache.clear();
-        this.applyScenePreset(this.currentPreset);
-      });
-
-      this.renderer = glRenderer;
-      this.backend = 'WebGL2';
-      this.pmremGenerator = new THREE.PMREMGenerator(glRenderer);
-      this.pmremGenerator.compileEquirectangularShader();
+      this.initWebGL2Renderer(width, height);
     }
 
     container.innerHTML = '';
@@ -438,16 +449,118 @@ export class RendererEngine {
     this.camera.aspect = width / Math.max(1, height);
     this.camera.updateProjectionMatrix();
 
+    this.mountControls();
+
+    window.addEventListener('resize', this.onResize);
+    this.applyScenePreset(DEFAULT_SCENE_PRESET_ID);
+    return this.backend;
+  }
+
+  private initWebGL2Renderer(width: number, height: number): void {
+    const glRenderer = new THREE.WebGLRenderer({
+      antialias: !this.isSoftwareGl,
+      powerPreference: 'high-performance',
+      stencil: false,
+    });
+    glRenderer.setPixelRatio(this.isSoftwareGl ? 1 : Math.min(window.devicePixelRatio || 1, 2));
+    glRenderer.setSize(width, height);
+    glRenderer.outputColorSpace = THREE.SRGBColorSpace;
+    glRenderer.toneMapping = THREE.ACESFilmicToneMapping;
+    glRenderer.toneMappingExposure = 1.08;
+    glRenderer.shadowMap.enabled = true;
+    glRenderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+    if (this.isSoftwareGl) {
+      this.sunLight.shadow.mapSize.set(1024, 1024);
+    }
+
+    glRenderer.domElement.addEventListener('webglcontextlost', (e) => {
+      e.preventDefault();
+      this.contextLost = true;
+    });
+    glRenderer.domElement.addEventListener('webglcontextrestored', () => {
+      this.contextLost = false;
+      this.envCache.clear();
+      this.applyScenePreset(this.currentPreset);
+    });
+
+    this.renderer = glRenderer;
+    this.backend = 'WebGL2';
+    this.tslContext = null;
+    this.pmremGenerator = new THREE.PMREMGenerator(glRenderer);
+    this.pmremGenerator.compileEquirectangularShader();
+  }
+
+  private mountControls(): void {
+    this.controls?.dispose();
     this.controls = new OrbitControls(this.camera, this.renderer.domElement);
     this.controls.enableDamping = true;
     this.controls.dampingFactor = 0.06;
     this.controls.maxPolarAngle = Math.PI * 0.495;
     this.controls.minDistance = 2.6;
     this.controls.maxDistance = 38;
+  }
 
-    window.addEventListener('resize', this.onResize);
-    this.applyScenePreset(DEFAULT_SCENE_PRESET_ID);
-    return this.backend;
+  private fallbackToWebGL2(): void {
+    if (this.fallbackTriggered || this.backend === 'WebGL2' || !this.container) return;
+    this.fallbackTriggered = true;
+
+    const oldRenderer = this.renderer;
+    const oldPmrem = this.pmremGenerator;
+    const oldSkyMat = this.skyDome.material as THREE.Material;
+    const oldEnvTargets = Array.from(this.envCache.values());
+
+    this.envCache.clear();
+    this.scene.environment = null;
+    this.pmremGenerator = null;
+
+    // 1. Replace Sky Dome with GLSL material FIRST before touching WebGPU teardown
+    const glslMat = this.createGlslSkyMaterial(this.currentPreset);
+    this.skyDome.material = glslMat;
+    this.skyUniforms = glslMat.uniforms as unknown as SkyUniformSet;
+
+    // 2. Install healthy WebGL2 renderer & controls immediately so frameLoop can never touch the failed WebGPU renderer
+    const width = this.container.clientWidth || window.innerWidth || 1280;
+    const height = this.container.clientHeight || window.innerHeight || 720;
+    this.camera.coordinateSystem = THREE.WebGLCoordinateSystem;
+    this.camera.aspect = width / Math.max(1, height);
+    this.camera.updateProjectionMatrix();
+    this.initWebGL2Renderer(width, height);
+    this.container.innerHTML = '';
+    this.container.appendChild(this.renderer.domElement);
+    this.mountControls();
+
+    // 3. Downgrade Ocean shader & update HUD badge, then apply preset on WebGL2
+    try {
+      this.onBackendFallback?.('WebGL2');
+    } catch {
+      // keep renderer healthy even if callback throws
+    }
+    this.applyScenePreset(this.currentPreset);
+
+    // 4. Safely dispose old WebGPU resources LAST (materials BEFORE renderer to avoid Nodes.delete usedTimes crash!)
+    for (const rt of oldEnvTargets) {
+      try {
+        rt.dispose();
+      } catch {
+        // ignore dispose errors on failed WebGPU device
+      }
+    }
+    try {
+      oldPmrem?.dispose();
+    } catch {
+      // ignore
+    }
+    try {
+      oldSkyMat.dispose();
+    } catch {
+      // ignore
+    }
+    try {
+      oldRenderer?.dispose();
+    } catch {
+      // ignore
+    }
   }
 
   /**
@@ -469,6 +582,7 @@ export class RendererEngine {
       abs,
       sin,
       add,
+      sub,
       mul,
       cos,
     } = ctx.tsl;
@@ -488,12 +602,13 @@ export class RendererEngine {
     const dir = normalize(positionLocal);
     const h = dir.y;
 
-    const upperFactor = pow(clamp(h, 0.0, 1.0), 0.46);
+    // Strictly WGSL-valid: pow bases clamped > 0 and smoothstep always uses low < high!
+    const upperFactor = pow(clamp(h, 0.0001, 1.0), 0.46);
     const upperSky = mix(uHorizonColor, uZenithColor, upperFactor);
     const lowerSky = mix(uHorizonColor, uGroundColor, clamp(mul(h, -3.5), 0.0, 1.0));
     const baseSky = mix(lowerSky, upperSky, smoothstep(-0.02, 0.02, h));
 
-    const sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+    const sunDot = max(dot(dir, normalize(uSunDir)), 0.0001);
     const wideGlow = mul(pow(sunDot, 4.5), 0.48);
     const tightGlow = mul(pow(sunDot, 36.0), 0.85);
     const sunDisc = mul(
@@ -504,7 +619,7 @@ export class RendererEngine {
     const withHalo = add(baseSky, mul(uSunHaloColor, add(wideGlow, tightGlow)));
     const withSun = mix(withHalo, mul(uSunColor, 1.95), sunDisc);
 
-    // Subtle animated atmospheric cloud wisps
+    // Subtle animated atmospheric cloud wisps (WGSL-compliant low < high smoothstep!)
     const cloudWave = mul(
       add(
         sin(add(mul(dir.x, 7.0), mul(uTime, 0.08))),
@@ -512,9 +627,10 @@ export class RendererEngine {
       ),
       0.5
     );
+    const cloudFadeTop = sub(1.0, smoothstep(0.35, 0.9, h));
     const cloudMask = mul(
       smoothstep(0.15, 0.82, cloudWave),
-      mul(smoothstep(0.03, 0.22, h), smoothstep(0.9, 0.35, h))
+      mul(smoothstep(0.03, 0.22, h), cloudFadeTop)
     );
     const litCloud = mix(mul(uCloudTint, 0.8), mul(uSunColor, 1.15), pow(sunDot, 2.5));
     const withClouds = mix(withSun, litCloud, mul(cloudMask, 0.32));
@@ -589,7 +705,71 @@ export class RendererEngine {
     window.setTimeout(() => cb(performance.now()), 80);
   }
 
+  private buildProceduralEquirectEnv(presetId: ScenePresetId): THREE.DataTexture {
+    const cached = this.equirectEnvCache.get(presetId);
+    if (cached) return cached;
+
+    const sky = SKY_PRESET_CONFIGS[presetId];
+    const zenith = new THREE.Color(sky.zenithColor);
+    const horizon = new THREE.Color(sky.horizonColor);
+    const ground = new THREE.Color(sky.groundColor);
+    const sunCol = new THREE.Color(sky.sunColor);
+    const sunDir = new THREE.Vector3(...sky.sunDir).normalize();
+
+    const w = 128;
+    const h = 64;
+    const data = new Uint8Array(w * h * 4);
+    const dir = new THREE.Vector3();
+    const col = new THREE.Color();
+
+    for (let y = 0; y < h; y++) {
+      const v = (y + 0.5) / h;
+      const phi = (1 - v) * Math.PI; // 0 = top (+Y), PI = bottom (-Y)
+      const sinPhi = Math.sin(phi);
+      const cosPhi = Math.cos(phi);
+
+      for (let x = 0; x < w; x++) {
+        const u = (x + 0.5) / w;
+        const theta = u * Math.PI * 2;
+        dir.set(Math.cos(theta) * sinPhi, cosPhi, Math.sin(theta) * sinPhi);
+
+        if (dir.y >= 0) {
+          col.copy(horizon).lerp(zenith, Math.pow(dir.y, 0.5));
+        } else {
+          col.copy(horizon).lerp(ground, Math.min(1, -dir.y * 2.5));
+        }
+
+        const sunDot = Math.max(0, dir.dot(sunDir));
+        const sunGlow = Math.pow(sunDot, 10) * 0.75 + Math.pow(sunDot, 48) * 1.4;
+        col.r = Math.min(1, col.r + sunCol.r * sunGlow);
+        col.g = Math.min(1, col.g + sunCol.g * sunGlow);
+        col.b = Math.min(1, col.b + sunCol.b * sunGlow);
+
+        const idx = (y * w + x) * 4;
+        data[idx] = Math.round(col.r * 255);
+        data[idx + 1] = Math.round(col.g * 255);
+        data[idx + 2] = Math.round(col.b * 255);
+        data[idx + 3] = 255;
+      }
+    }
+
+    const tex = new THREE.DataTexture(data, w, h, THREE.RGBAFormat);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    tex.mapping = THREE.EquirectangularReflectionMapping;
+    tex.magFilter = THREE.LinearFilter;
+    tex.minFilter = THREE.LinearFilter;
+    tex.generateMipmaps = false;
+    tex.needsUpdate = true;
+
+    this.equirectEnvCache.set(presetId, tex);
+    return tex;
+  }
+
   private getOrBuildEnvironment(presetId: ScenePresetId): THREE.Texture | null {
+    if (this.backend === 'WebGPU') {
+      return this.buildProceduralEquirectEnv(presetId);
+    }
+
     const cached = this.envCache.get(presetId);
     if (cached) return cached.texture;
     if (!this.pmremGenerator) return null;
@@ -734,7 +914,17 @@ export class RendererEngine {
 
   public render(): void {
     if (this.renderer && !this.contextLost) {
-      this.renderer.render(this.scene, this.camera);
+      try {
+        this.renderer.render(this.scene, this.camera);
+      } catch (err) {
+        if (this.backend === 'WebGPU') {
+          console.warn('WebGPU render error, falling back to WebGL2:', err);
+          this.fallbackToWebGL2();
+          this.renderer.render(this.scene, this.camera);
+        } else {
+          throw err;
+        }
+      }
     }
   }
 
@@ -745,9 +935,17 @@ export class RendererEngine {
       rt.dispose();
     }
     this.envCache.clear();
+    for (const tex of this.equirectEnvCache.values()) {
+      tex.dispose();
+    }
+    this.equirectEnvCache.clear();
     this.pmremGenerator?.dispose();
     this.skyDome.geometry.dispose();
-    (this.skyDome.material as THREE.Material).dispose();
+    try {
+      (this.skyDome.material as THREE.Material).dispose();
+    } catch {
+      // ignore
+    }
     this.renderer?.dispose();
   }
 

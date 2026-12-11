@@ -22,7 +22,7 @@ async function bootstrap(): Promise<void> {
   }
 
   const rendererEngine = new RendererEngine();
-  const backend = await rendererEngine.init(canvasContainer);
+  let activeBackend = await rendererEngine.init(canvasContainer);
 
   const pbrFactory = new PbrTextureFactory(256);
   pbrFactory.setMaxAnisotropy(rendererEngine.getMaxAnisotropy());
@@ -34,6 +34,11 @@ async function bootstrap(): Promise<void> {
   const audio = new AudioSynth();
   const input = new InputManager();
   const io = new AssetIOManager();
+
+  rendererEngine.setBackendFallbackHandler((nextBackend) => {
+    activeBackend = nextBackend;
+    environment.downgradeToWebGL2();
+  });
 
   environment.attachToScene(rendererEngine.scene);
   environment.applyScenePreset(DEFAULT_SCENE_PRESET_ID);
@@ -122,7 +127,7 @@ async function bootstrap(): Promise<void> {
 
     rendererEngine.render();
 
-    const snapshot = controller.getHudSnapshot(backend);
+    const snapshot = controller.getHudSnapshot(activeBackend);
     if (document.body.dataset.mode !== snapshot.mode) {
       document.body.dataset.mode = snapshot.mode;
     }
