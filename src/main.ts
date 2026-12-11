@@ -4,12 +4,14 @@ import { PbrTextureFactory } from './assets/PbrTextureFactory';
 import { VehicleFactory } from './assets/VehicleFactory';
 import { DEFAULT_SCENE_PRESET_ID } from './config/catalog';
 import { EnvironmentBuilder } from './engine/EnvironmentBuilder';
+import { FpsTracker } from './engine/fpsTracker';
 import { ParticleSystem } from './engine/ParticleSystem';
 import { RendererEngine } from './engine/RendererEngine';
 import { AudioSynth } from './gameplay/AudioSynth';
 import { GameController } from './gameplay/GameController';
 import { InputManager } from './gameplay/InputManager';
 import { AssetIOManager } from './io/AssetIOManager';
+import type { VehicleId } from './types';
 import { StudioUI } from './ui/StudioUI';
 
 async function bootstrap(): Promise<void> {
@@ -76,6 +78,7 @@ async function bootstrap(): Promise<void> {
     input,
     io,
     audio,
+    pbr: pbrFactory,
   });
 
   document.body.dataset.state = 'playing';
@@ -83,18 +86,28 @@ async function bootstrap(): Promise<void> {
   document.body.dataset.mode = controller.getMode();
   document.body.dataset.appRoute = controller.getMapRouteId();
   document.body.dataset.paused = 'false';
+  document.body.dataset.character = controller.getPlayerRig().state.characterId;
+  document.body.dataset.vehicle = controller.getPlayerRig().state.vehicleId;
+  document.body.dataset.posture = String(controller.getPlayerRig().characterRoot.userData.activePosture ?? '');
 
   // Restore any persisted custom models from IndexedDB
   try {
     const savedAssets = await io.db.listCustomAssets();
     for (const saved of savedAssets) {
-      const normalized = await io.parseModelBuffer(saved.data, saved.fileName, saved.slot);
+      const normalized = await io.parseModelBuffer(
+        saved.data,
+        saved.fileName,
+        saved.slot,
+        saved.slot === 'vehicle' ? (saved.targetId as VehicleId) : undefined
+      );
       controller.setCustomSlotMesh(saved.slot, normalized, saved.transform);
+      ui.setSlotTransform(saved.slot, saved.transform);
     }
   } catch {
     // Clean first run or IndexedDB disabled in private mode
   }
 
+  const fpsTracker = new FpsTracker(500);
   let lastTime = performance.now();
   let elapsedSec = 0;
 
@@ -127,7 +140,11 @@ async function bootstrap(): Promise<void> {
 
     rendererEngine.render();
 
-    const snapshot = controller.getHudSnapshot(activeBackend);
+    const fps = fpsTracker.sample(now);
+    const snapshot = controller.getHudSnapshot(activeBackend, fps);
+    if (document.body.dataset.fps !== String(fps)) {
+      document.body.dataset.fps = String(fps);
+    }
     if (document.body.dataset.mode !== snapshot.mode) {
       document.body.dataset.mode = snapshot.mode;
     }
@@ -142,6 +159,16 @@ async function bootstrap(): Promise<void> {
     }
     if (playerState && typeof playerState.routeT === 'number') {
       document.body.dataset.routeT = playerState.routeT.toFixed(4);
+    }
+    if (document.body.dataset.character !== snapshot.characterId) {
+      document.body.dataset.character = snapshot.characterId;
+    }
+    if (document.body.dataset.vehicle !== snapshot.vehicleId) {
+      document.body.dataset.vehicle = snapshot.vehicleId;
+    }
+    const activePosture = String(controller.getPlayerRig()?.characterRoot.userData.activePosture ?? '');
+    if (document.body.dataset.posture !== activePosture) {
+      document.body.dataset.posture = activePosture;
     }
     ui?.update(snapshot);
 

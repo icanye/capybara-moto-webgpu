@@ -51,41 +51,134 @@ export class AssetIOManager {
   }
 
   /**
-   * Auto-normalizes any imported 3D Object3D so its bounding box sits cleanly
-   * on Y=0, centered on X/Z, and scaled to fit the target slot height.
+   * Auto-normalizes any imported 3D Object3D inside a clean alignment pivot so:
+   * - Internal GLB/FBX root transforms and pivots are preserved intact
+   * - Sideways-authored vehicles (X longer than Z) are auto-rotated 90° to align with driving +Z
+   * - Scale matches real vehicle dimensions (e.g. motorcycle ~2.38m long, not shrunken to 1.55m)
+   * - Exact post-transform bounding box sits flush on Y=0, centered on X/Z
+   * - Suggested rider seat height is recorded for automatic saddle alignment
    */
-  public autoNormalizeObject(object: THREE.Object3D, targetHeight: number): THREE.Group {
+  public autoNormalizeObject(
+    object: THREE.Object3D,
+    targetSize: number,
+    options?: { slot?: 'character' | 'vehicle'; vehicleId?: VehicleId }
+  ): THREE.Group {
     const wrapper = new THREE.Group();
     wrapper.name = 'NormalizedImportedAsset';
-    wrapper.add(object);
 
-    object.updateMatrixWorld(true);
-    const box = new THREE.Box3().setFromObject(object);
-    const size = new THREE.Vector3();
-    const center = new THREE.Vector3();
-    box.getSize(size);
-    box.getCenter(center);
+    const alignPivot = new THREE.Group();
+    alignPivot.name = 'NormalizedAlignPivot';
+    alignPivot.add(object);
+    wrapper.add(alignPivot);
 
-    const maxDim = Math.max(size.x, size.y, size.z, 0.001);
-    const scale = targetHeight / maxDim;
+    wrapper.updateMatrixWorld(true);
+    const rawBox = new THREE.Box3().setFromObject(alignPivot);
+    const rawSize = new THREE.Vector3();
+    rawBox.getSize(rawSize);
 
-    object.scale.multiplyScalar(scale);
-    object.position.set(
-      -center.x * scale,
-      -box.min.y * scale,
-      -center.z * scale
-    );
-    object.updateMatrixWorld(true);
+    const slot = options?.slot;
+    const vehicleId = options?.vehicleId ?? 'motorcycle';
+
+    // Auto-orient elongated vehicles exported along X axis to face along driving Z axis
+    if (slot === 'vehicle' && vehicleId !== 'unicycle' && rawSize.x > rawSize.z * 1.18) {
+      alignPivot.rotation.y = Math.PI / 2;
+      wrapper.updateMatrixWorld(true);
+    }
+
+    const alignedBox = new THREE.Box3().setFromObject(alignPivot);
+    const alignedSize = new THREE.Vector3();
+    alignedBox.getSize(alignedSize);
+
+    let scale: number;
+    if (slot === 'vehicle') {
+      const profile = this.getVehicleTargetProfile(vehicleId);
+      if (vehicleId === 'unicycle') {
+        scale = profile.height / Math.max(alignedSize.y, 0.001);
+      } else {
+        const byLength = profile.length / Math.max(alignedSize.z, 0.001);
+        const resultingHeight = alignedSize.y * byLength;
+        if (resultingHeight > profile.maxHeight) {
+          scale = profile.maxHeight / Math.max(alignedSize.y, 0.001);
+        } else if (resultingHeight < profile.minHeight && alignedSize.y > 0.001) {
+          scale = profile.minHeight / alignedSize.y;
+        } else {
+          scale = byLength;
+        }
+      }
+    } else {
+      const maxDim = Math.max(alignedSize.x, alignedSize.y, alignedSize.z, 0.001);
+      scale = targetSize / maxDim;
+    }
+
+    alignPivot.scale.setScalar(scale);
+    wrapper.updateMatrixWorld(true);
+
+    // Recompute exact world bounds AFTER rotation + scaling to guarantee flush Y=0 grounding
+    const finalBox = new THREE.Box3().setFromObject(alignPivot);
+    const finalCenter = new THREE.Vector3();
+    const finalSize = new THREE.Vector3();
+    finalBox.getCenter(finalCenter);
+    finalBox.getSize(finalSize);
+
+    alignPivot.position.set(-finalCenter.x, -finalBox.min.y, -finalCenter.z);
+    wrapper.updateMatrixWorld(true);
+
+    wrapper.userData.normalizedSize = {
+      x: finalSize.x,
+      y: finalSize.y,
+      z: finalSize.z,
+    };
+
+    if (slot === 'vehicle') {
+      const seatRatioByVehicle: Record<VehicleId, number> = {
+        motorcycle: 0.68,
+        sports_car: 0.56,
+        scooter: 0.5,
+        twist_car: 0.64,
+        bicycle: 0.82,
+        unicycle: 0.92,
+      };
+      const defaultSeatY = getVehicleConfig(vehicleId).seatOffset[1];
+      const estimatedSeat = finalSize.y * seatRatioByVehicle[vehicleId];
+      wrapper.userData.suggestedSeatY = Math.max(
+        defaultSeatY * 0.65,
+        Math.min(defaultSeatY * 1.35, estimatedSeat)
+      );
+    }
+
     return wrapper;
+  }
+
+  private getVehicleTargetProfile(vehicleId: VehicleId): {
+    length: number;
+    height: number;
+    minHeight: number;
+    maxHeight: number;
+  } {
+    switch (vehicleId) {
+      case 'motorcycle':
+        return { length: 2.38, height: 1.24, minHeight: 0.95, maxHeight: 1.56 };
+      case 'sports_car':
+        return { length: 3.45, height: 1.15, minHeight: 0.9, maxHeight: 1.55 };
+      case 'scooter':
+        return { length: 1.55, height: 1.2, minHeight: 0.9, maxHeight: 1.45 };
+      case 'twist_car':
+        return { length: 1.42, height: 0.72, minHeight: 0.52, maxHeight: 1.05 };
+      case 'bicycle':
+        return { length: 2.08, height: 1.12, minHeight: 0.92, maxHeight: 1.38 };
+      case 'unicycle':
+        return { length: 0.95, height: 1.04, minHeight: 0.85, maxHeight: 1.28 };
+    }
   }
 
   public async parseModelBuffer(
     buffer: ArrayBuffer,
     fileName: string,
-    slot: 'character' | 'vehicle'
+    slot: 'character' | 'vehicle',
+    vehicleId?: VehicleId
   ): Promise<THREE.Group> {
     const format = this.detectFormat(fileName);
-    const targetHeight = slot === 'character' ? 1.15 : 1.55;
+    const targetHeight = slot === 'character' ? 1.15 : 2.38;
     let parsed: THREE.Object3D;
 
     if (format === 'glb' || format === 'gltf') {
@@ -105,7 +198,10 @@ export class AssetIOManager {
       parsed = this.fbxLoader.parse(buffer, '');
     }
 
-    return this.autoNormalizeObject(parsed, targetHeight);
+    return this.autoNormalizeObject(parsed, targetHeight, {
+      slot,
+      vehicleId: slot === 'vehicle' ? (vehicleId ?? 'motorcycle') : undefined,
+    });
   }
 
   public async importModelFile(
@@ -116,7 +212,12 @@ export class AssetIOManager {
   ): Promise<THREE.Group> {
     const buffer = await file.arrayBuffer();
     const format = this.detectFormat(file.name);
-    const normalized = await this.parseModelBuffer(buffer, file.name, slot);
+    const normalized = await this.parseModelBuffer(
+      buffer,
+      file.name,
+      slot,
+      slot === 'vehicle' ? (targetId as VehicleId) : undefined
+    );
 
     await this.db.saveCustomAsset({
       slot,
@@ -129,6 +230,19 @@ export class AssetIOManager {
     });
 
     return normalized;
+  }
+
+  public async updateCustomAssetTransform(
+    slot: 'character' | 'vehicle',
+    transform: TransformOverride
+  ): Promise<void> {
+    const existing = await this.db.getCustomAsset(slot).catch(() => null);
+    if (!existing) return;
+    await this.db.saveCustomAsset({
+      ...existing,
+      transform: { ...transform },
+      updatedAt: Date.now(),
+    });
   }
 
   public scanMaterials(root: THREE.Object3D): ScannedMaterialEntry[] {

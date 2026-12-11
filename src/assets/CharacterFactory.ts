@@ -4,8 +4,9 @@ import {
   createSculptedLathe,
   ensureCleanNormals,
 } from '../engine/geometryUtils';
-import type { CharacterId } from '../types';
+import type { CharacterId, VehicleId } from '../types';
 import { PbrTextureFactory } from './PbrTextureFactory';
+import { computeRidingPose } from './ridingKinematics';
 
 export interface CharacterBuildResult {
   root: THREE.Group;
@@ -153,7 +154,10 @@ export class CharacterFactory {
     root: THREE.Group,
     elapsedSec: number,
     speed: number,
-    steer: number
+    steer: number,
+    vehicleId: VehicleId = 'motorcycle',
+    crankPhase = 0,
+    throttle?: number
   ): void {
     const id = root.userData.characterId as CharacterId | undefined;
     const anim = root.userData.animParts as Record<string, THREE.Object3D> | undefined;
@@ -161,51 +165,84 @@ export class CharacterFactory {
     if (!id || !anim) return;
 
     const absSpeed = Math.abs(speed);
-    const speedFactor = Math.min(1, absSpeed / 40);
-
-    // Universal living breathing, road heave & aerodynamic crouch
-    const breathPhase = elapsedSec * (2.3 + speedFactor * 1.1);
-    const breath = Math.sin(breathPhase);
-    const roadBob = Math.sin(elapsedSec * (6.0 + speedFactor * 11.0)) * (0.006 + speedFactor * 0.016);
+    const speedFactor = Math.min(1, absSpeed / 36);
+    const pose = computeRidingPose({
+      characterId: id,
+      vehicleId,
+      elapsedSec,
+      speed,
+      steer,
+      crankPhase,
+      throttle,
+    });
+    root.userData.activePosture = pose.posture;
 
     if (bodyPivot) {
-      bodyPivot.position.y = roadBob + breath * 0.007;
-      // Subtle aerodynamic forward lean at high speeds + banking into corners
-      bodyPivot.rotation.x = 0.04 + speedFactor * 0.14 + breath * 0.016;
-      bodyPivot.rotation.z = -steer * 0.11;
+      bodyPivot.position.y = pose.bodyOffsetY;
+      bodyPivot.position.z = pose.bodyOffsetZ;
+      bodyPivot.rotation.set(pose.bodyRotX, pose.bodyRotY, pose.bodyRotZ);
     }
 
     if (anim.torso) {
-      anim.torso.scale.set(1 + breath * 0.022, 1 + breath * 0.016, 1 + breath * 0.025);
+      anim.torso.scale.set(pose.torsoScaleX, pose.torsoScaleY, pose.torsoScaleZ);
     }
 
-    // Natural periodic blinking (~every 3.9 seconds, crisp 0.16s blink)
-    const blinkCycle = elapsedSec % 3.9;
-    const blinkAmount =
-      blinkCycle > 3.72 ? Math.sin(((blinkCycle - 3.72) / 0.18) * Math.PI) : 0;
+    // Natural periodic eyelid blinking
     if (anim.leftEyelid && anim.rightEyelid) {
-      anim.leftEyelid.scale.y = 0.18 + blinkAmount * 1.05;
-      anim.rightEyelid.scale.y = 0.18 + blinkAmount * 1.05;
+      anim.leftEyelid.scale.y = 0.18 + pose.blinkAmount * 1.05;
+      anim.rightEyelid.scale.y = 0.18 + pose.blinkAmount * 1.05;
     }
 
-    // Articulated steering arms follow handlebar & subtle shoulder sway
+    // Articulated steering / balancing arms driven by vehicle posture
     if (anim.leftArm && anim.rightArm) {
       const baseX = (anim.leftArm.userData.baseRotX as number) ?? 0;
       const baseY = (anim.leftArm.userData.baseRotY as number) ?? 0;
-      anim.leftArm.rotation.x = baseX - steer * 0.12 + breath * 0.025;
-      anim.rightArm.rotation.x = baseX + steer * 0.12 + breath * 0.025;
-      anim.leftArm.rotation.y = baseY + steer * 0.16;
-      anim.rightArm.rotation.y = -baseY + steer * 0.16;
+      const baseZ = (anim.leftArm.userData.baseRotZ as number) ?? 0;
+      anim.leftArm.rotation.set(
+        baseX + pose.leftArm.rotX,
+        baseY + pose.leftArm.rotY,
+        baseZ + pose.leftArm.rotZ
+      );
+      anim.rightArm.rotation.set(
+        baseX + pose.rightArm.rotX,
+        -baseY + pose.rightArm.rotY,
+        -baseZ + pose.rightArm.rotZ
+      );
     }
 
+    // Articulated wings (Pelican) driven by vehicle posture
+    if (anim.leftWing && anim.rightWing) {
+      anim.leftWing.rotation.set(pose.leftWing.rotX, pose.leftWing.rotY, pose.leftWing.rotZ);
+      anim.rightWing.rotation.set(pose.rightWing.rotX, pose.rightWing.rotY, pose.rightWing.rotZ);
+    }
+
+    // Articulated legs for ALL 5 characters driven by vehicle posture (pedal / kick / rearset / cockpit / wiggle)
+    if (anim.leftLeg && anim.rightLeg) {
+      const lBaseY = (anim.leftLeg.userData.basePosY as number) ?? anim.leftLeg.position.y;
+      const lBaseZ = (anim.leftLeg.userData.basePosZ as number) ?? anim.leftLeg.position.z;
+      const rBaseY = (anim.rightLeg.userData.basePosY as number) ?? anim.rightLeg.position.y;
+      const rBaseZ = (anim.rightLeg.userData.basePosZ as number) ?? anim.rightLeg.position.z;
+
+      anim.leftLeg.rotation.set(pose.leftLeg.rotX, pose.leftLeg.rotY, pose.leftLeg.rotZ);
+      anim.leftLeg.position.y = lBaseY + pose.leftLeg.offsetY;
+      anim.leftLeg.position.z = lBaseZ + pose.leftLeg.offsetZ;
+
+      anim.rightLeg.rotation.set(pose.rightLeg.rotX, pose.rightLeg.rotY, pose.rightLeg.rotZ);
+      anim.rightLeg.position.y = rBaseY + pose.rightLeg.offsetY;
+      anim.rightLeg.position.z = rBaseZ + pose.rightLeg.offsetZ;
+    }
+
+    if (anim.neck) {
+      anim.neck.rotation.x = pose.neckRotX;
+      anim.neck.rotation.y = pose.neckRotY;
+    }
+
+    if (anim.head) {
+      anim.head.rotation.set(pose.headRotX, pose.headRotY, pose.headRotZ);
+    }
+
+    // Signature species secondary motion layered cleanly atop vehicle kinematics
     if (id === 'capybara') {
-      if (anim.head) {
-        // Calm curious head scanning + gentle speed nod + turn anticipation
-        anim.head.rotation.x = 0.05 + Math.sin(elapsedSec * 2.1) * 0.045 - speedFactor * 0.05;
-        anim.head.rotation.y = steer * 0.28 + Math.sin(elapsedSec * 0.85) * 0.09;
-        anim.head.rotation.z = -steer * 0.08 + Math.sin(elapsedSec * 1.4) * 0.025;
-      }
-      // Expressive independent ear twitches
       const earPulseL = Math.pow(Math.max(0, Math.sin(elapsedSec * 2.4 + 0.5)), 12);
       const earPulseR = Math.pow(Math.max(0, Math.sin(elapsedSec * 2.9 + 2.2)), 14);
       if (anim.leftEar) anim.leftEar.rotation.z = 0.28 + earPulseL * 0.32;
@@ -220,39 +257,10 @@ export class CharacterFactory {
           0.242 + Math.abs(Math.sin(elapsedSec * wobbleFreq)) * (0.006 + 0.012 * speedFactor);
       }
     } else if (id === 'pelican') {
-      // Graceful gliding/flapping wings + pumping pedaling legs + rhythmic neck bob (like "追着落日蹬"!)
-      const cadence = elapsedSec * (4.2 + speedFactor * 7.5);
-      const flap = Math.sin(cadence * 0.7) * (0.14 + speedFactor * 0.26);
-      if (anim.leftWing) {
-        anim.leftWing.rotation.z = 0.22 + flap;
-        anim.leftWing.rotation.x = Math.cos(cadence * 0.7) * 0.08;
-      }
-      if (anim.rightWing) {
-        anim.rightWing.rotation.z = -0.22 - flap;
-        anim.rightWing.rotation.x = Math.cos(cadence * 0.7) * 0.08;
-      }
-      if (anim.neck) {
-        anim.neck.rotation.x = Math.sin(cadence) * (0.05 + speedFactor * 0.06);
-        anim.neck.rotation.y = steer * 0.22;
-      }
-      if (anim.head) {
-        anim.head.rotation.x = -Math.sin(cadence) * 0.05 + Math.sin(elapsedSec * 1.8) * 0.04;
-        anim.head.rotation.y = steer * 0.18;
-      }
       if (anim.pouch) {
-        anim.pouch.scale.set(1 + breath * 0.06, 1 + breath * 0.09, 1);
-      }
-      if (anim.leftLeg && anim.rightLeg) {
-        const pedalAmp = 0.18 + speedFactor * 0.34;
-        anim.leftLeg.rotation.x = Math.sin(cadence) * pedalAmp;
-        anim.rightLeg.rotation.x = Math.sin(cadence + Math.PI) * pedalAmp;
+        anim.pouch.scale.set(1 + pose.breath * 0.06, 1 + pose.breath * 0.09, 1);
       }
     } else if (id === 'koala') {
-      if (anim.head) {
-        anim.head.rotation.y = steer * 0.3 + Math.sin(elapsedSec * 1.1) * 0.08;
-        anim.head.rotation.z = -steer * 0.14 + Math.sin(elapsedSec * 2.2) * 0.04;
-        anim.head.rotation.x = Math.sin(elapsedSec * 2.5) * 0.04;
-      }
       const earWiggle = Math.sin(elapsedSec * 5.2) * (0.04 + speedFactor * 0.09);
       if (anim.leftEar) anim.leftEar.rotation.z = 0.24 + earWiggle;
       if (anim.rightEar) anim.rightEar.rotation.z = -0.24 - earWiggle;
@@ -262,12 +270,9 @@ export class CharacterFactory {
           0.16 + speedFactor * 0.56 + Math.sin(elapsedSec * 8.5) * (0.04 + 0.09 * speedFactor);
       }
       if (anim.prayerBeads) {
-        anim.prayerBeads.rotation.z = Math.sin(elapsedSec * (3.2 + speedFactor * 4)) * 0.07 - steer * 0.14;
-        anim.prayerBeads.rotation.x = speedFactor * 0.12 + breath * 0.03;
-      }
-      if (anim.head) {
-        anim.head.rotation.y = steer * 0.2 + Math.sin(elapsedSec * 0.9) * 0.06;
-        anim.head.rotation.x = Math.sin(elapsedSec * 1.9) * 0.045;
+        anim.prayerBeads.rotation.z =
+          Math.sin(elapsedSec * (3.2 + speedFactor * 4)) * 0.07 - steer * 0.14;
+        anim.prayerBeads.rotation.x = speedFactor * 0.12 + pose.breath * 0.03;
       }
       if (anim.leftEar && anim.rightEar) {
         const earFlick = Math.pow(Math.max(0, Math.sin(elapsedSec * 2.1)), 10) * 0.18;
@@ -281,12 +286,8 @@ export class CharacterFactory {
         anim.miniBasketball.position.y = 0.88 + Math.sin(elapsedSec * 3.6) * 0.08;
       }
       if (anim.hairGroup) {
-        anim.hairGroup.rotation.x = -speedFactor * 0.16 + Math.sin(elapsedSec * 9.0) * 0.04 * speedFactor;
-      }
-      if (anim.head) {
-        // Rhythmic musical groove + turn look
-        anim.head.rotation.y = steer * 0.28 + Math.sin(elapsedSec * 3.2) * 0.08;
-        anim.head.rotation.z = Math.sin(elapsedSec * 6.4) * 0.055;
+        anim.hairGroup.rotation.x =
+          -speedFactor * 0.16 + Math.sin(elapsedSec * 9.0) * 0.04 * speedFactor;
       }
     }
   }
@@ -391,18 +392,35 @@ export class CharacterFactory {
     this.addVolumetricFurShells(belly, { ...furOpts, maxLength: 0.028, tipColorHex: 0xdca06a });
     torsoGroup.add(belly);
 
-    // Rounded hind haunches tucked realistically onto the sportbike saddle
+    // Articulated hind legs & paws (pedaling on bicycle/unicycle, kicking on scooter, tucked on moto!)
+    let leftLeg!: THREE.Group;
+    let rightLeg!: THREE.Group;
     for (const side of [-1, 1]) {
-      const haunch = new THREE.Mesh(new THREE.SphereGeometry(0.18, 18, 14), furMat);
-      haunch.scale.set(0.74, 0.94, 1.18);
-      haunch.position.set(side * 0.23, 0.18, -0.02);
-      this.addVolumetricFurShells(haunch, { ...furOpts, maxLength: 0.032 });
-      torsoGroup.add(haunch);
+      const legPivot = new THREE.Group();
+      legPivot.name = side < 0 ? 'Capybara_LeftLeg' : 'Capybara_RightLeg';
+      legPivot.position.set(side * 0.22, 0.19, -0.02);
+      legPivot.userData.basePosY = 0.19;
+      legPivot.userData.basePosZ = -0.02;
 
-      const foot = new THREE.Mesh(new THREE.SphereGeometry(0.072, 12, 10), darkSnoutMat);
-      foot.scale.set(0.85, 0.55, 1.35);
-      foot.position.set(side * 0.25, 0.04, 0.14);
-      torsoGroup.add(foot);
+      const haunch = new THREE.Mesh(new THREE.SphereGeometry(0.155, 16, 12), furMat);
+      haunch.scale.set(0.74, 0.96, 1.12);
+      haunch.position.set(0, -0.04, 0.0);
+      this.addVolumetricFurShells(haunch, { ...furOpts, maxLength: 0.028, shellCount: 3 });
+      legPivot.add(haunch);
+
+      const shin = new THREE.Mesh(new THREE.CylinderGeometry(0.068, 0.052, 0.3, 12), furMat);
+      shin.position.set(0, -0.24, 0.04);
+      shin.rotation.x = 0.14;
+      legPivot.add(shin);
+
+      const foot = new THREE.Mesh(new THREE.SphereGeometry(0.068, 12, 10), darkSnoutMat);
+      foot.scale.set(0.86, 0.52, 1.38);
+      foot.position.set(0, -0.39, 0.09);
+      legPivot.add(foot);
+
+      parent.add(legPivot);
+      if (side < 0) leftLeg = legPivot;
+      else rightLeg = legPivot;
     }
     parent.add(torsoGroup);
 
@@ -571,6 +589,8 @@ export class CharacterFactory {
       rightEyelid,
       leftArm,
       rightArm,
+      leftLeg,
+      rightLeg,
     };
   }
 
@@ -739,12 +759,15 @@ export class CharacterFactory {
     const rightWing = createWing(1);
     parent.add(leftWing, rightWing);
 
-    // Animated pedaling/perching legs reaching cleanly to bicycle pedals
+    // Animated pedaling/perching/kicking legs
     let leftLeg!: THREE.Group;
     let rightLeg!: THREE.Group;
     for (const side of [-1, 1]) {
       const legPivot = new THREE.Group();
+      legPivot.name = side < 0 ? 'Pelican_LeftLeg' : 'Pelican_RightLeg';
       legPivot.position.set(side * 0.12, 0.08, 0.05);
+      legPivot.userData.basePosY = 0.08;
+      legPivot.userData.basePosZ = 0.05;
       const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.02, 0.42, 10), beakMat);
       leg.position.set(0, -0.2, 0.05);
       leg.rotation.x = 0.24;
@@ -780,12 +803,12 @@ export class CharacterFactory {
   private buildKoala(parent: THREE.Group): void {
     const furMat = this.pbr.createPhysicalMaterial('fur_koala', {
       name: 'Koala_Fur',
-      colorHex: 0x8f97a3,
-      normalScale: 0.45,
+      colorHex: 0x737c88,
+      normalScale: 0.48,
     });
     const creamMat = new THREE.MeshStandardMaterial({
       name: 'Koala_CreamFur',
-      color: 0xe6e8ec,
+      color: 0xd8dce2,
       roughness: 0.92,
     });
     const noseMat = new THREE.MeshPhysicalMaterial({
@@ -802,16 +825,16 @@ export class CharacterFactory {
     });
     const eyelidMat = new THREE.MeshStandardMaterial({
       name: 'Koala_Eyelid',
-      color: 0x868e9a,
+      color: 0x727a86,
       roughness: 0.9,
     });
 
     const koalaFurOpts: FurShellOptions = {
       shellCount: 5,
-      maxLength: 0.038,
+      maxLength: 0.036,
       gravityDroop: 0.28,
-      rootColorHex: 0x767f8c,
-      tipColorHex: 0xd0d6de,
+      rootColorHex: 0x545d69,
+      tipColorHex: 0xa6aeb9,
       roughness: 0.94,
     };
 
@@ -911,6 +934,36 @@ export class CharacterFactory {
       else rightArm = armPivot;
     }
 
+    // Articulated fluffy koala legs & paws for all 6 vehicle postures
+    let leftLeg!: THREE.Group;
+    let rightLeg!: THREE.Group;
+    for (const side of [-1, 1]) {
+      const legPivot = new THREE.Group();
+      legPivot.name = side < 0 ? 'Koala_LeftLeg' : 'Koala_RightLeg';
+      legPivot.position.set(side * 0.17, 0.14, 0.01);
+      legPivot.userData.basePosY = 0.14;
+      legPivot.userData.basePosZ = 0.01;
+
+      const thigh = new THREE.Mesh(new THREE.SphereGeometry(0.115, 14, 10), furMat);
+      thigh.scale.set(0.78, 1.05, 1.02);
+      thigh.position.set(0, -0.06, 0.01);
+      this.addVolumetricFurShells(thigh, { ...koalaFurOpts, maxLength: 0.024, shellCount: 3 });
+      legPivot.add(thigh);
+
+      const calf = new THREE.Mesh(new THREE.CylinderGeometry(0.056, 0.046, 0.2, 10), furMat);
+      calf.position.set(0, -0.21, 0.03);
+      legPivot.add(calf);
+
+      const paw = new THREE.Mesh(new THREE.SphereGeometry(0.058, 12, 10), noseMat);
+      paw.scale.set(0.88, 0.54, 1.32);
+      paw.position.set(0, -0.32, 0.07);
+      legPivot.add(paw);
+
+      parent.add(legPivot);
+      if (side < 0) leftLeg = legPivot;
+      else rightLeg = legPivot;
+    }
+
     parent.parent!.userData.animParts = {
       torso: torsoGroup,
       head: headGroup,
@@ -920,6 +973,8 @@ export class CharacterFactory {
       rightEyelid,
       leftArm,
       rightArm,
+      leftLeg,
+      rightLeg,
     };
   }
 
@@ -1103,6 +1158,35 @@ export class CharacterFactory {
       else rightArm = armPivot;
     }
 
+    // Articulated sturdy bear legs & woven monk sandals for all 6 vehicle postures
+    const sandalMat = new THREE.MeshStandardMaterial({
+      name: 'MonkBear_Sandal',
+      color: 0x9b7a4b,
+      roughness: 0.88,
+    });
+    let leftLeg!: THREE.Group;
+    let rightLeg!: THREE.Group;
+    for (const side of [-1, 1]) {
+      const legPivot = new THREE.Group();
+      legPivot.name = side < 0 ? 'MonkBear_LeftLeg' : 'MonkBear_RightLeg';
+      legPivot.position.set(side * 0.25, 0.16, 0.02);
+      legPivot.userData.basePosY = 0.16;
+      legPivot.userData.basePosZ = 0.02;
+
+      const thigh = new THREE.Mesh(new THREE.CylinderGeometry(0.115, 0.092, 0.3, 12), bearFurMat);
+      thigh.position.set(0, -0.15, 0.02);
+      this.addVolumetricFurShells(thigh, { ...bearFurOpts, maxLength: 0.024, shellCount: 3 });
+      legPivot.add(thigh);
+
+      const foot = new THREE.Mesh(new THREE.BoxGeometry(0.14, 0.065, 0.22), sandalMat);
+      foot.position.set(0, -0.32, 0.07);
+      legPivot.add(foot);
+
+      parent.add(legPivot);
+      if (side < 0) leftLeg = legPivot;
+      else rightLeg = legPivot;
+    }
+
     parent.parent!.userData.animParts = {
       torso: torsoGroup,
       head: headGroup,
@@ -1114,6 +1198,8 @@ export class CharacterFactory {
       rightEyelid,
       leftArm,
       rightArm,
+      leftLeg,
+      rightLeg,
     };
   }
 
@@ -1277,6 +1363,43 @@ export class CharacterFactory {
     ballGroup.add(seam1, seam2);
     parent.add(ballGroup);
 
+    // Articulated denim trouser legs & street basketball sneakers for all 6 vehicle postures
+    const sneakerMat = new THREE.MeshStandardMaterial({
+      name: 'KunToy_Sneaker',
+      color: 0xeff2f7,
+      roughness: 0.42,
+    });
+    const soleMat = new THREE.MeshStandardMaterial({
+      name: 'KunToy_SneakerSole',
+      color: 0x1a1e28,
+      roughness: 0.78,
+    });
+    let leftLeg!: THREE.Group;
+    let rightLeg!: THREE.Group;
+    for (const side of [-1, 1]) {
+      const legPivot = new THREE.Group();
+      legPivot.name = side < 0 ? 'KunToy_LeftLeg' : 'KunToy_RightLeg';
+      legPivot.position.set(side * 0.135, 0.13, 0.02);
+      legPivot.userData.basePosY = 0.13;
+      legPivot.userData.basePosZ = 0.02;
+
+      const trouser = new THREE.Mesh(new THREE.CylinderGeometry(0.075, 0.062, 0.28, 12), denimMat);
+      trouser.position.set(0, -0.14, 0.02);
+      legPivot.add(trouser);
+
+      const shoe = new THREE.Mesh(new THREE.BoxGeometry(0.1, 0.068, 0.175), sneakerMat);
+      shoe.position.set(0, -0.3, 0.06);
+      legPivot.add(shoe);
+
+      const sole = new THREE.Mesh(new THREE.BoxGeometry(0.104, 0.022, 0.18), soleMat);
+      sole.position.set(0, -0.335, 0.06);
+      legPivot.add(sole);
+
+      parent.add(legPivot);
+      if (side < 0) leftLeg = legPivot;
+      else rightLeg = legPivot;
+    }
+
     parent.parent!.userData.animParts = {
       torso: torsoGroup,
       head: headGroup,
@@ -1286,6 +1409,8 @@ export class CharacterFactory {
       rightEyelid,
       leftArm,
       rightArm,
+      leftLeg,
+      rightLeg,
     };
   }
 }

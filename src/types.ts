@@ -234,6 +234,7 @@ export interface TakedownBannerEvent {
 export interface GameHudSnapshot {
   mode: GameMode;
   rendererBackend: 'WebGPU' | 'WebGL2';
+  fps?: number;
   characterId: CharacterId;
   vehicleId: VehicleId;
   scenePresetId: ScenePresetId;

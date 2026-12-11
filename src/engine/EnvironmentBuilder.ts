@@ -497,13 +497,15 @@ export class EnvironmentBuilder {
       color: 0xffffff,
       map: roadTex.map ?? roadFallback.albedo,
       normalMap: roadTex.normalMap ?? roadFallback.normal,
-      normalScale: new THREE.Vector2(0.24, 0.24),
+      normalScale: new THREE.Vector2(0.72, 0.72),
       roughnessMap: roadTex.roughnessMap ?? roadFallback.roughness,
-      roughness: 0.94,
+      aoMap: roadTex.aoMap ?? roadFallback.ao,
+      aoMapIntensity: 0.48,
+      roughness: 0.96,
       metalness: 0.02,
-      clearcoat: 0.03,
-      clearcoatRoughness: 0.65,
-      envMapIntensity: 0.52,
+      clearcoat: 0.04,
+      clearcoatRoughness: 0.58,
+      envMapIntensity: 0.48,
     });
 
     const halfW = this.trackWidth * 0.5;
@@ -526,7 +528,7 @@ export class EnvironmentBuilder {
       name: 'Coastal_RacingCurb',
       color: 0xffffff,
       map: curbTex ?? null,
-      roughness: 0.74,
+      roughness: 0.82,
       metalness: 0.02,
     });
 
@@ -559,8 +561,11 @@ export class EnvironmentBuilder {
       color: seawallTex.map ? 0xffffff : 0xd0c6b6,
       map: seawallTex.map ?? null,
       normalMap: seawallTex.normalMap ?? null,
-      normalScale: new THREE.Vector2(0.55, 0.55),
-      roughness: 0.86,
+      normalScale: new THREE.Vector2(1.05, 1.05),
+      roughnessMap: seawallTex.roughnessMap ?? null,
+      aoMap: seawallTex.aoMap ?? null,
+      aoMapIntensity: 0.55,
+      roughness: 0.94,
       metalness: 0.02,
     });
 
@@ -623,7 +628,9 @@ export class EnvironmentBuilder {
       const pad = new THREE.Mesh(padGeo, this.boostPadMat);
       pad.name = `BoostPad_${i + 1}`;
       pad.rotation.order = 'YXZ';
-      pad.rotation.y = pt.heading;
+      // PlaneGeometry +Y (canvas top / chevron tips) maps to -Z under Rx(-PI/2),
+      // so adding Math.PI aligns chevron tips cleanly along forward (+sin(heading), 0, +cos(heading))
+      pad.rotation.y = pt.heading + Math.PI;
       pad.rotation.x = -Math.PI / 2;
       pad.position.set(pt.x, 0.045, pt.z);
       this.trackGroup.add(pad);
@@ -647,14 +654,16 @@ export class EnvironmentBuilder {
     const segA = 80;
     const geo = new THREE.BufferGeometry();
     const positions: number[] = [];
+    const uvs: number[] = [];
     const colors: number[] = [];
     const indices: number[] = [];
 
-    const sandColor = new THREE.Color(0xdcc79c);
-    const grassColor = new THREE.Color(0x527a44);
-    const meadowColor = new THREE.Color(0x769454);
-    const rockColor = new THREE.Color(0x888176);
-    const wetSandColor = new THREE.Color(0xb19c75);
+    // Light calibrated elevation tinting so photorealistic ground map detail shines vividly
+    const sandColor = new THREE.Color(0xeae0c8);
+    const grassColor = new THREE.Color(0xbdcaa8);
+    const meadowColor = new THREE.Color(0xd2d6ba);
+    const rockColor = new THREE.Color(0xc5beb4);
+    const wetSandColor = new THREE.Color(0xc2b49a);
     const tmpColor = new THREE.Color();
 
     for (let ir = 0; ir <= segR; ir++) {
@@ -698,6 +707,7 @@ export class EnvironmentBuilder {
         }
 
         positions.push(x, y, z);
+        uvs.push(x * 0.055, z * 0.055);
 
         if (y < -0.7) {
           tmpColor.copy(wetSandColor);
@@ -726,15 +736,23 @@ export class EnvironmentBuilder {
     }
 
     geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+    geo.setAttribute('uv', new THREE.Float32BufferAttribute(uvs, 2));
     geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
     geo.setIndex(indices);
     geo.computeVertexNormals();
     ensureCleanNormals(geo);
 
+    const terrainTex = this.pbr.getCoastalTerrainTextures();
     const terrainMat = new THREE.MeshStandardMaterial({
       name: 'Coastal_IslandTerrain',
       vertexColors: true,
-      roughness: 0.92,
+      map: terrainTex.map ?? null,
+      normalMap: terrainTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(0.95, 0.95),
+      roughnessMap: terrainTex.roughnessMap ?? null,
+      aoMap: terrainTex.aoMap ?? null,
+      aoMapIntensity: 0.45,
+      roughness: 0.96,
       metalness: 0.0,
     });
     const island = new THREE.Mesh(geo, terrainMat);
@@ -742,11 +760,14 @@ export class EnvironmentBuilder {
     island.receiveShadow = true;
     this.trackGroup.add(island);
 
-    // Distant smooth sculpted coastal headlands framing the horizon with atmospheric coastal foliage shading
+    // Distant sculpted coastal headlands with photographic rock/scrub surface relief
     const mountainMat = new THREE.MeshStandardMaterial({
       name: 'Distant_Headland',
       vertexColors: true,
-      roughness: 0.94,
+      map: terrainTex.map ?? null,
+      normalMap: terrainTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.97,
       metalness: 0.0,
     });
     const distantPeaks: Array<[number, number, number, number, number]> = [
@@ -757,13 +778,14 @@ export class EnvironmentBuilder {
       [-340, 250, 120, 32, 85],
       [70, -380, 165, 46, 110],
     ];
-    const baseCliff = new THREE.Color(0x4b6274);
-    const midSlope = new THREE.Color(0x526e64);
-    const ridgeTop = new THREE.Color(0x6d7f76);
+    const baseCliff = new THREE.Color(0x7c8e99);
+    const midSlope = new THREE.Color(0x889e92);
+    const ridgeTop = new THREE.Color(0xa6b2aa);
     const colTmp = new THREE.Color();
     for (const [mx, mz, rx, ry, rz] of distantPeaks) {
       const peakGeo = new THREE.SphereGeometry(1, 28, 16, 0, Math.PI * 2, 0, Math.PI * 0.52);
       const pos = peakGeo.attributes.position;
+      const uvAttr = peakGeo.attributes.uv;
       const vCols: number[] = [];
       for (let i = 0; i < pos.count; i++) {
         const vx = pos.getX(i);
@@ -774,7 +796,13 @@ export class EnvironmentBuilder {
           Math.sin(vx * 3.2 + mx * 0.02) * 0.18 +
           Math.cos(vz * 2.8 + mz * 0.02) * 0.14;
         const slope = Math.pow(Math.max(0, vy), 1.35);
-        pos.setXYZ(i, vx * rx * ridge, slope * ry * ridge, vz * rz * ridge);
+        const px = vx * rx * ridge;
+        const py = slope * ry * ridge;
+        const pz = vz * rz * ridge;
+        pos.setXYZ(i, px, py, pz);
+        if (uvAttr) {
+          uvAttr.setXY(i, (px + mx) * 0.022, (pz + mz) * 0.022);
+        }
         const hNorm = Math.min(1, slope * 1.15);
         if (hNorm < 0.45) {
           colTmp.copy(baseCliff).lerp(midSlope, hNorm / 0.45);
@@ -937,7 +965,7 @@ export class EnvironmentBuilder {
 
     for (let i = -2; i <= 2; i++) {
       const lamp = new THREE.Mesh(new THREE.SphereGeometry(0.16, 12, 10), lightRedMat);
-      lamp.position.set(i * 0.82, height - 1.95, 0.22);
+      lamp.position.set(i * 0.82, height - 1.95, -0.22);
       archGroup.add(lamp);
     }
 
@@ -954,26 +982,33 @@ export class EnvironmentBuilder {
       this.buildLighthouseLandmark(-102, 1.5, 0);
     }
 
-    // 2. Sculpted Curved Coastal Coconut Palm Trees
-    const barkTex = this.pbr.getPalmBarkTexture();
+    // 2. Sculpted Curved Coastal Coconut Palm Trees with veined pinnate fronds & fibrous bark normals
+    const barkTex = this.pbr.getPalmBarkTextures();
     const trunkMat = new THREE.MeshStandardMaterial({
       name: 'Palm_TrunkBark',
-      color: barkTex ? 0xffffff : 0x7c5a3e,
-      map: barkTex ?? null,
-      roughness: 0.92,
+      color: barkTex.map ? 0xffffff : 0x7c5a3e,
+      map: barkTex.map ?? null,
+      normalMap: barkTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(0.85, 0.85),
+      roughness: 0.94,
       metalness: 0.0,
     });
+    const frondTex = this.pbr.getPalmFrondTextures();
     const frondMat = new THREE.MeshStandardMaterial({
       name: 'Palm_FrondLeaf',
-      color: 0x3f8f37,
-      roughness: 0.64,
+      color: frondTex.map ? 0xffffff : 0x3b7634,
+      map: frondTex.map ?? null,
+      normalMap: frondTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(0.65, 0.65),
+      alphaTest: frondTex.map ? 0.35 : 0.0,
+      roughness: 0.68,
       metalness: 0.02,
       side: THREE.DoubleSide,
     });
     const coconutMat = new THREE.MeshStandardMaterial({
       name: 'Palm_Coconut',
       color: 0x4f3520,
-      roughness: 0.82,
+      roughness: 0.84,
     });
 
     const frondGeo = this.createPalmFrondGeometry();
@@ -1105,11 +1140,18 @@ export class EnvironmentBuilder {
       this.trackGroup.add(lamp);
     }
 
-    // 4. Weathered Coastal Shoreline Boulders nestled organically at waterline
+    // 4. Weathered Coastal Shoreline Boulders with photorealistic granite/limestone relief
+    const rockTex = this.pbr.getBoulderTextures();
     const rockMat = new THREE.MeshStandardMaterial({
       name: 'Coastal_Boulder',
-      color: 0x867f73,
-      roughness: 0.93,
+      color: rockTex.map ? 0xd4cdc0 : 0x867f73,
+      map: rockTex.map ?? null,
+      normalMap: rockTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(1.15, 1.15),
+      roughnessMap: rockTex.roughnessMap ?? null,
+      aoMap: rockTex.aoMap ?? null,
+      aoMapIntensity: 0.55,
+      roughness: 0.95,
       metalness: 0.02,
     });
     const rockGeo = ensureCleanNormals(new THREE.IcosahedronGeometry(2.3, 2));
@@ -1151,7 +1193,7 @@ export class EnvironmentBuilder {
       const t = i / segs;
       const x = t * 3.75;
       const y = Math.sin(t * Math.PI * 0.82) * 0.78 - t * t * 1.45;
-      const halfWidth = Math.sin(Math.pow(t, 0.65) * Math.PI) * 0.62;
+      const halfWidth = Math.sin(Math.pow(t, 0.65) * Math.PI) * 0.68;
       const droopZ = halfWidth * 0.35;
 
       positions.push(x, y - droopZ, -halfWidth);
@@ -1184,15 +1226,20 @@ export class EnvironmentBuilder {
     group.name = 'CoastalLighthouse';
     group.position.set(x, y, z);
 
+    const seawallTex = this.pbr.getSeawallTextures();
     const whiteMat = new THREE.MeshStandardMaterial({
       name: 'Lighthouse_Stucco',
-      color: 0xf4f1ea,
-      roughness: 0.78,
+      color: 0xf0ece2,
+      normalMap: seawallTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(0.32, 0.32),
+      roughness: 0.86,
     });
     const crimsonMat = new THREE.MeshStandardMaterial({
       name: 'Lighthouse_Stripe',
-      color: 0xc82333,
-      roughness: 0.62,
+      color: 0xb82430,
+      normalMap: seawallTex.normalMap ?? null,
+      normalScale: new THREE.Vector2(0.24, 0.24),
+      roughness: 0.72,
     });
     const darkMetalMat = new THREE.MeshStandardMaterial({
       name: 'Lighthouse_Roof',
@@ -1251,18 +1298,19 @@ export class EnvironmentBuilder {
   }
 
   private buildTakedownArena(): void {
-    const arenaTex = this.pbr.getArenaFloorTexture();
+    const arenaTex = this.pbr.getArenaFloorTextures();
     const asphaltBundle = this.pbr.getBundle('asphalt_road');
     const floorMat = new THREE.MeshPhysicalMaterial({
       name: 'Arena_AsphaltFloor',
-      color: 0x4b5c7a,
-      map: arenaTex ?? asphaltBundle.albedo,
-      normalMap: asphaltBundle.normal,
-      normalScale: new THREE.Vector2(0.18, 0.18),
-      roughness: 0.62,
-      metalness: 0.22,
-      clearcoat: 0.12,
-      clearcoatRoughness: 0.42,
+      color: 0x8aa0be,
+      map: arenaTex.map ?? asphaltBundle.albedo,
+      normalMap: arenaTex.normalMap ?? asphaltBundle.normal,
+      normalScale: new THREE.Vector2(0.55, 0.55),
+      roughnessMap: arenaTex.roughnessMap ?? asphaltBundle.roughness,
+      roughness: 0.78,
+      metalness: 0.18,
+      clearcoat: 0.14,
+      clearcoatRoughness: 0.36,
       envMapIntensity: 0.65,
     });
 

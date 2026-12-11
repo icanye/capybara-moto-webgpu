@@ -141,6 +141,10 @@ export class GameController {
     return this.rigs[0];
   }
 
+  public getEnvironment(): EnvironmentBuilder {
+    return this.environment;
+  }
+
   public getCameraMode(): CameraMode {
     return this.cameraMode;
   }
@@ -330,12 +334,19 @@ export class GameController {
       rig.root.rotation.y = s.heading + s.spin360Angle;
       rig.vehicleRoot.rotation.z = s.leanAngle;
 
-      this.vehicleFactory.updateAnimation(rig.vehicleRoot, simDt, s.speed, -s.leanAngle * 2);
+      const vehStats = getVehicleConfig(s.vehicleId).stats;
+      const steerAnim = -s.leanAngle * 2;
+      this.vehicleFactory.updateAnimation(rig.vehicleRoot, simDt, s.speed, steerAnim);
+      const crankPhase = (rig.vehicleRoot.userData.crankPhase as number) ?? 0;
+      const throttleNorm = Math.min(1, Math.max(0, s.speed / Math.max(1, vehStats.maxSpeed)));
       this.characterFactory.updateAnimation(
         rig.characterRoot,
         this.elapsedTimeSec,
         s.speed,
-        -s.leanAngle * 2
+        steerAnim,
+        s.vehicleId,
+        crankPhase,
+        throttleNorm
       );
 
       if (s.shockwaveActive || (s.nitro > 1 && input.nitro && s.isPlayer)) {
@@ -465,7 +476,7 @@ export class GameController {
     }
   }
 
-  public getHudSnapshot(rendererBackend: 'WebGPU' | 'WebGL2'): GameHudSnapshot {
+  public getHudSnapshot(rendererBackend: 'WebGPU' | 'WebGL2', fps = 0): GameHudSnapshot {
     const player = this.rigs[0]?.state;
     const standings = this.computeStandings();
     const playerStanding = standings.find((s) => s.isPlayer);
@@ -480,6 +491,7 @@ export class GameController {
     return {
       mode: this.mode,
       rendererBackend,
+      fps,
       characterId: this.playerCharacterId,
       vehicleId: this.playerVehicleId,
       scenePresetId: this.scenePresetId,
@@ -1154,13 +1166,23 @@ export class GameController {
 
     // If player has an imported custom vehicle or character mesh, mount it cleanly
     if (rig.state.isPlayer && this.customVehicleNode) {
+      const contactShadow = vehBuild.root.getObjectByName('ContactShadowDisc');
       const customWrap = new THREE.Group();
       customWrap.name = 'CustomVehicleWrapper';
       customWrap.add(this.customVehicleNode.clone(true));
       vehBuild.root.clear();
+      if (contactShadow) vehBuild.root.add(contactShadow);
       vehBuild.root.add(customWrap);
       vehBuild.root.add(vehBuild.seatSocket);
       vehBuild.root.add(vehBuild.handlebarSocket);
+
+      const suggestedSeatY = Number(this.customVehicleNode.userData.suggestedSeatY);
+      if (Number.isFinite(suggestedSeatY) && suggestedSeatY > 0.1) {
+        vehBuild.seatSocket.userData.baseSeatY = suggestedSeatY;
+        vehBuild.seatSocket.position.y = suggestedSeatY;
+      } else {
+        vehBuild.seatSocket.userData.baseSeatY = vehBuild.seatSocket.position.y;
+      }
     }
 
     if (rig.state.isPlayer && this.customCharacterNode) {
@@ -1193,6 +1215,15 @@ export class GameController {
         customWrap.position.set(t.offsetX, t.offsetY, t.offsetZ);
         customWrap.scale.setScalar(t.scale);
         customWrap.rotation.y = THREE.MathUtils.degToRad(t.rotationY);
+      }
+      // Keep rider seated smoothly on the uploaded vehicle when user scales or shifts Y
+      const seatSocket = rig.vehicleRoot.getObjectByName('Socket_Seat');
+      if (seatSocket) {
+        const baseSeatY =
+          typeof seatSocket.userData.baseSeatY === 'number'
+            ? seatSocket.userData.baseSeatY
+            : getVehicleConfig(rig.state.vehicleId).seatOffset[1];
+        seatSocket.position.y = baseSeatY * t.scale + t.offsetY;
       }
     }
   }

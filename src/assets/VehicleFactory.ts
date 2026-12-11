@@ -46,6 +46,7 @@ export class VehicleFactory {
     const wheels: THREE.Object3D[] = [];
     let crankset: THREE.Object3D | null = null;
     let steeringGroup: THREE.Object3D | null = null;
+    let steeringWheel: THREE.Object3D | null = null;
     let pennantFlag: THREE.Object3D | null = null;
 
     switch (vehicleId) {
@@ -53,7 +54,7 @@ export class VehicleFactory {
         ({ steeringGroup } = this.buildMotorcycle(chassis, paintHex, config.accentColor, wheels));
         break;
       case 'sports_car':
-        this.buildSportsCar(chassis, paintHex, config.accentColor, wheels);
+        ({ steeringWheel } = this.buildSportsCar(chassis, paintHex, config.accentColor, wheels));
         break;
       case 'scooter':
         ({ steeringGroup } = this.buildScooter(chassis, paintHex, config.accentColor, wheels));
@@ -70,7 +71,7 @@ export class VehicleFactory {
         ));
         break;
       case 'unicycle':
-        this.buildUnicycle(chassis, paintHex, config.accentColor, wheels);
+        ({ crankset } = this.buildUnicycle(chassis, paintHex, config.accentColor, wheels));
         break;
     }
 
@@ -118,9 +119,13 @@ export class VehicleFactory {
     root.userData.wheels = wheels;
     root.userData.crankset = crankset;
     root.userData.steeringGroup = steeringGroup;
+    root.userData.steeringWheel = steeringWheel;
     root.userData.pennantFlag = pennantFlag;
     root.userData.flagPhase = 0;
     root.userData.suspPhase = 0;
+    root.userData.wigglePhase = 0;
+    root.userData.crankPhase = 0;
+    root.userData.wheelPhase = 0;
     root.userData.prevSpeed = 0;
     root.userData.seatSocket = seatSocket;
     root.userData.handlebarSocket = handlebarSocket;
@@ -149,20 +154,39 @@ export class VehicleFactory {
     speed: number,
     steer: number
   ): void {
+    const vehicleId = root.userData.vehicleId as VehicleId | undefined;
     const wheels = (root.userData.wheels as THREE.Object3D[] | undefined) ?? [];
     const wheelSpin = speed * dt * 2.4;
     for (const w of wheels) {
       w.rotation.x += wheelSpin;
     }
+    root.userData.wheelPhase = ((root.userData.wheelPhase as number) || 0) + wheelSpin;
 
     const crankset = root.userData.crankset as THREE.Object3D | null | undefined;
     if (crankset) {
-      crankset.rotation.x += wheelSpin * 0.72;
+      const crankRatio = vehicleId === 'unicycle' ? 1.0 : 0.72;
+      const crankDelta = wheelSpin * crankRatio;
+      crankset.rotation.x += crankDelta;
+      root.userData.crankPhase = ((root.userData.crankPhase as number) || 0) + crankDelta;
     }
 
+    const speedFactor = Math.min(1, Math.abs(speed) / 36);
     const steeringGroup = root.userData.steeringGroup as THREE.Object3D | null | undefined;
     if (steeringGroup) {
-      steeringGroup.rotation.y = -steer * 0.36;
+      if (vehicleId === 'twist_car') {
+        const wigglePhase =
+          ((root.userData.wigglePhase as number) || 0) + dt * (4.2 + speedFactor * 5.2);
+        root.userData.wigglePhase = wigglePhase;
+        const wiggleOsc = Math.sin(wigglePhase) * (0.14 + speedFactor * 0.34);
+        steeringGroup.rotation.y = -steer * 0.36 + wiggleOsc;
+      } else {
+        steeringGroup.rotation.y = -steer * 0.36;
+      }
+    }
+
+    const steeringWheel = root.userData.steeringWheel as THREE.Object3D | null | undefined;
+    if (steeringWheel) {
+      steeringWheel.rotation.z = steer * 1.25;
     }
 
     // Live suspension heave, engine idle pulse, and acceleration squat / braking dive
@@ -172,7 +196,6 @@ export class VehicleFactory {
       const accel = dt > 0.0005 ? (speed - prevSpeed) / dt : 0;
       root.userData.prevSpeed = speed;
 
-      const speedFactor = Math.min(1, Math.abs(speed) / 40);
       const suspPhase = ((root.userData.suspPhase as number) || 0) + dt * (8 + speedFactor * 14);
       root.userData.suspPhase = suspPhase;
 
@@ -766,7 +789,7 @@ export class VehicleFactory {
     paintHex: number,
     accentHex: number,
     wheels: THREE.Object3D[]
-  ): void {
+  ): { steeringWheel: THREE.Group } {
     const paintMat = this.pbr.createPhysicalMaterial('car_paint', {
       name: 'SportsCar_ClearcoatPaint',
       colorHex: paintHex,
@@ -828,10 +851,21 @@ export class VehicleFactory {
     cockpit.position.set(0, 0.68, -0.14);
     parent.add(cockpit);
 
-    const steeringWheel = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.025, 10, 24), carbonMat);
-    steeringWheel.position.set(0, 0.88, 0.44);
-    steeringWheel.rotation.x = -0.45;
-    parent.add(steeringWheel);
+    const steeringMount = new THREE.Group();
+    steeringMount.position.set(0, 0.88, 0.44);
+    steeringMount.rotation.x = -0.45;
+    parent.add(steeringMount);
+
+    const steeringWheel = new THREE.Group();
+    steeringWheel.name = 'SportsCar_SteeringWheel';
+    const steeringRim = new THREE.Mesh(new THREE.TorusGeometry(0.18, 0.024, 10, 24), carbonMat);
+    const spokeHoriz = new THREE.Mesh(new THREE.BoxGeometry(0.32, 0.03, 0.022), alloyMat);
+    const spokeVert = new THREE.Mesh(new THREE.BoxGeometry(0.032, 0.16, 0.022), alloyMat);
+    spokeVert.position.y = -0.08;
+    const centerHub = new THREE.Mesh(new THREE.CylinderGeometry(0.048, 0.048, 0.032, 12), interiorMat);
+    centerHub.rotation.x = Math.PI / 2;
+    steeringWheel.add(steeringRim, spokeHoriz, spokeVert, centerHub);
+    steeringMount.add(steeringWheel);
 
     const windshield = new THREE.Mesh(new THREE.BoxGeometry(1.48, 0.4, 0.05), glassMat);
     windshield.position.set(0, 0.94, 0.56);
@@ -892,6 +926,7 @@ export class VehicleFactory {
       parent.add(w);
       wheels.push(w);
     });
+    return { steeringWheel };
   }
 
   private buildScooter(
@@ -1215,7 +1250,7 @@ export class VehicleFactory {
     paintHex: number,
     accentHex: number,
     wheels: THREE.Object3D[]
-  ): void {
+  ): { crankset: THREE.Group } {
     const forkMat = this.pbr.createPhysicalMaterial('car_paint', {
       name: 'Unicycle_ForkPaint',
       colorHex: paintHex,
@@ -1230,6 +1265,11 @@ export class VehicleFactory {
     const tireMat = this.pbr.createPhysicalMaterial('rubber_tire', {
       name: 'Unicycle_Tire',
     });
+    const pedalMat = new THREE.MeshStandardMaterial({
+      name: 'Unicycle_PedalGrip',
+      color: 0x22262e,
+      roughness: 0.82,
+    });
 
     const wheel = this.createDetailedWheel({
       radius: 0.38,
@@ -1241,6 +1281,21 @@ export class VehicleFactory {
     });
     wheel.position.set(0, 0.45, 0);
     parent.add(wheel);
+
+    // Direct-drive hub crankset + 180-deg opposed pedals
+    const crankset = new THREE.Group();
+    crankset.name = 'Unicycle_Crankset';
+    crankset.position.set(0, 0.45, 0);
+    for (const side of [-1, 1]) {
+      const crankArm = new THREE.Mesh(new THREE.BoxGeometry(0.022, 0.19, 0.03), rimMat);
+      crankArm.position.set(side * 0.145, side * 0.075, 0);
+      crankset.add(crankArm);
+
+      const pedal = new THREE.Mesh(new THREE.BoxGeometry(0.085, 0.024, 0.095), pedalMat);
+      pedal.position.set(side * 0.19, side * 0.155, 0);
+      crankset.add(pedal);
+    }
+    parent.add(crankset);
 
     for (const side of [-1, 1]) {
       const leg = new THREE.Mesh(new THREE.CylinderGeometry(0.024, 0.022, 0.5, 10), forkMat);
@@ -1256,5 +1311,6 @@ export class VehicleFactory {
     parent.add(saddle);
 
     wheels.push(wheel);
+    return { crankset };
   }
 }

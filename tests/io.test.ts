@@ -117,4 +117,62 @@ describe('StorageDB (IndexedDB) & AssetIOManager (Multi-Format I/O + 6-Channel P
 
     pbr.dispose();
   });
+
+  it('auto-aligns sideways oversized motorcycle OBJ along +Z, grounds min.y === 0, computes suggestedSeatY, and persists transform edits', async () => {
+    // Sideways motorcycle: 100 units along X (length), 50 units along Y (elevated +25..+75), 34 units along Z (width)
+    const sidewaysBikeObj = `
+      v -50 25 -17
+      v 50 25 -17
+      v 50 75 -17
+      v -50 75 -17
+      v -50 25 17
+      v 50 25 17
+      v 50 75 17
+      v -50 75 17
+      f 1 2 3 4
+      f 5 6 7 8
+      f 1 5 8 4
+      f 2 6 7 3
+    `;
+    const buf = new TextEncoder().encode(sidewaysBikeObj).buffer;
+    const normalized = await io.parseModelBuffer(buf, 'custom_moto.obj', 'vehicle', 'motorcycle');
+
+    const box = new THREE.Box3().setFromObject(normalized);
+    const size = new THREE.Vector3();
+    const center = new THREE.Vector3();
+    box.getSize(size);
+    box.getCenter(center);
+
+    // Sideways X-axis bike should be auto-rotated to face along driving +Z
+    expect(size.z).toBeGreaterThan(size.x);
+    expect(size.z).toBeCloseTo(2.38, 1);
+    expect(box.min.y).toBeCloseTo(0, 3);
+    expect(center.x).toBeCloseTo(0, 3);
+    expect(center.z).toBeCloseTo(0, 3);
+    expect(normalized.userData.suggestedSeatY).toBeGreaterThan(0.55);
+    expect(normalized.userData.suggestedSeatY).toBeLessThan(1.25);
+
+    // Save custom asset and verify transform update persists
+    await db.saveCustomAsset({
+      slot: 'vehicle',
+      targetId: 'motorcycle',
+      fileName: 'custom_moto.obj',
+      format: 'obj',
+      data: buf,
+      transform: { offsetX: 0, offsetY: 0, offsetZ: 0, scale: 1, rotationY: 0 },
+      updatedAt: Date.now(),
+    });
+    await io.updateCustomAssetTransform('vehicle', {
+      offsetX: 0,
+      offsetY: 0.14,
+      offsetZ: 0,
+      scale: 1.15,
+      rotationY: 180,
+    });
+    const reloaded = await db.getCustomAsset('vehicle');
+    expect(reloaded?.transform.offsetY).toBeCloseTo(0.14, 3);
+    expect(reloaded?.transform.scale).toBeCloseTo(1.15, 3);
+    expect(reloaded?.transform.rotationY).toBe(180);
+  });
 });
+

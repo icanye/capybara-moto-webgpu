@@ -1,4 +1,6 @@
 import * as THREE from 'three';
+import { PbrTextureFactory } from '../assets/PbrTextureFactory';
+import { PHOTOREAL_PRESETS, type PhotorealPresetId } from '../assets/photorealTextures';
 import { CHARACTERS, MAP_ROUTES, SCENE_PRESETS, VEHICLES } from '../config/catalog';
 import { AudioSynth } from '../gameplay/AudioSynth';
 import { GameController } from '../gameplay/GameController';
@@ -38,13 +40,16 @@ export class StudioUI {
   private readonly input: InputManager;
   private readonly io: AssetIOManager;
   private readonly audio: AudioSynth;
+  private readonly pbr: PbrTextureFactory;
 
   private studioOpen = false;
   private pickerExpanded = false;
   private activeImportSlot: 'character' | 'vehicle' = 'character';
-  private scannedMaterials: ScannedMaterialEntry[] = [];
+  private scannedMaterials: Array<ScannedMaterialEntry & { scope: 'rig' | 'scene' }> = [];
   private selectedMaterialIndex = 0;
   private lastModeStatsHtml = '';
+  private lastFpsText = '';
+  private persistTransformTimer: number | null = null;
 
   private readonly transformBySlot: Record<'character' | 'vehicle', TransformOverride> = {
     character: { offsetX: 0, offsetY: 0, offsetZ: 0, scale: 1, rotationY: 0 },
@@ -55,6 +60,7 @@ export class StudioUI {
   private hudWrapper!: HTMLElement;
   private restoreHudBtn!: HTMLButtonElement;
   private backendBadge!: HTMLElement;
+  private fpsBadge!: HTMLElement;
   private pauseBtn!: HTMLButtonElement;
   private pausedBannerEl!: HTMLElement;
   private speedValueEl!: HTMLElement;
@@ -76,15 +82,25 @@ export class StudioUI {
     input: InputManager;
     io: AssetIOManager;
     audio: AudioSynth;
+    pbr?: PbrTextureFactory;
   }) {
     this.root = deps.root;
     this.controller = deps.controller;
     this.input = deps.input;
     this.io = deps.io;
     this.audio = deps.audio;
+    this.pbr = deps.pbr ?? new PbrTextureFactory(256);
 
     this.mount();
+    this.syncSlidersFromSlot();
     this.refreshMaterialList();
+  }
+
+  public setSlotTransform(slot: 'character' | 'vehicle', transform: TransformOverride): void {
+    this.transformBySlot[slot] = { ...transform };
+    if (this.activeImportSlot === slot) {
+      this.syncSlidersFromSlot();
+    }
   }
 
   public showToast(message: string): void {
@@ -98,13 +114,33 @@ export class StudioUI {
   public refreshMaterialList(): void {
     const rig = this.controller.getPlayerRig();
     if (!rig) return;
-    this.scannedMaterials = this.io.scanMaterials(rig.root);
+
+    const seenUuids = new Set<string>();
+    const combined: Array<ScannedMaterialEntry & { scope: 'rig' | 'scene' }> = [];
+
+    for (const entry of this.io.scanMaterials(rig.root)) {
+      if (entry.materialName.includes('_Shell_') || seenUuids.has(entry.material.uuid)) continue;
+      seenUuids.add(entry.material.uuid);
+      combined.push({ ...entry, scope: 'rig' });
+    }
+
+    const env = this.controller.getEnvironment();
+    for (const group of [env.trackGroup, env.arenaGroup]) {
+      for (const entry of this.io.scanMaterials(group)) {
+        if (seenUuids.has(entry.material.uuid)) continue;
+        seenUuids.add(entry.material.uuid);
+        combined.push({ ...entry, scope: 'scene' });
+      }
+    }
+
+    this.scannedMaterials = combined;
     this.materialSelectEl.innerHTML = '';
 
     this.scannedMaterials.forEach((entry, idx) => {
       const opt = document.createElement('option');
       opt.value = String(idx);
-      opt.textContent = `${entry.materialName} (${entry.meshName})`;
+      const prefix = entry.scope === 'scene' ? '[场景]' : '[主角/载具]';
+      opt.textContent = `${prefix} ${entry.materialName} (${entry.meshName})`;
       this.materialSelectEl.appendChild(opt);
     });
 
@@ -117,6 +153,16 @@ export class StudioUI {
     this.restoreHudBtn.style.display = snapshot.hudVisible ? 'none' : 'inline-flex';
     this.backendBadge.textContent = snapshot.rendererBackend === 'WebGPU' ? 'WebGPU' : 'WebGL2';
     this.backendBadge.className = `badge ${snapshot.rendererBackend === 'WebGPU' ? 'badge-gpu' : 'badge-gl'}`;
+
+    const fpsVal = snapshot.fps ?? 0;
+    const fpsText = fpsVal > 0 ? `${fpsVal} FPS` : '-- FPS';
+    if (fpsText !== this.lastFpsText) {
+      this.lastFpsText = fpsText;
+      this.fpsBadge.textContent = fpsText;
+      const tierClass =
+        fpsVal >= 45 ? 'badge-fps-good' : fpsVal >= 24 ? 'badge-fps-mid' : fpsVal > 0 ? 'badge-fps-low' : '';
+      this.fpsBadge.className = `badge badge-fps${tierClass ? ` ${tierClass}` : ''}`;
+    }
 
     this.pauseBtn.textContent = snapshot.paused ? '▶ 继续 P' : '⏸ 暂停 P';
     this.pauseBtn.classList.toggle('active', snapshot.paused);
@@ -304,6 +350,7 @@ export class StudioUI {
           <div class="brand">
             <span class="brand-title">水豚骑摩托车 3D</span>
             <span id="backend-badge" class="badge badge-gl">WebGL2</span>
+            <span id="fps-badge" class="badge badge-fps" aria-label="实时帧率">-- FPS</span>
           </div>
           <nav class="segmented-group" aria-label="游戏模式">
             <button data-mode="desktop" class="seg-btn active">桌面巡航</button>
@@ -345,11 +392,16 @@ export class StudioUI {
               <span>拖拽或点击选择本地 3D 模型 (自动归一化 & 存入 IndexedDB)</span>
             </label>
             <div class="slider-grid">
-              <label>偏移 X <input id="tr-ox" type="range" min="-2" max="2" step="0.05" value="0" /></label>
-              <label>偏移 Y <input id="tr-oy" type="range" min="-2" max="2" step="0.05" value="0" /></label>
-              <label>偏移 Z <input id="tr-oz" type="range" min="-2" max="2" step="0.05" value="0" /></label>
-              <label>缩放 <input id="tr-scale" type="range" min="0.2" max="3" step="0.05" value="1" /></label>
-              <label>Y旋转 <input id="tr-rot" type="range" min="-180" max="180" step="5" value="0" /></label>
+              <label>偏移 X <input id="tr-ox" type="range" min="-2" max="2" step="0.02" value="0" /><span id="val-ox" class="slider-val">0.00m</span></label>
+              <label>偏移 Y <input id="tr-oy" type="range" min="-2" max="2" step="0.02" value="0" /><span id="val-oy" class="slider-val">0.00m</span></label>
+              <label>偏移 Z <input id="tr-oz" type="range" min="-2" max="2" step="0.02" value="0" /><span id="val-oz" class="slider-val">0.00m</span></label>
+              <label>缩放 <input id="tr-scale" type="range" min="0.2" max="4" step="0.05" value="1" /><span id="val-scale" class="slider-val">1.00x</span></label>
+              <label>Y旋转 <input id="tr-rot" type="range" min="-180" max="180" step="5" value="0" /><span id="val-rot" class="slider-val">0°</span></label>
+            </div>
+            <div class="transform-quick-row">
+              <button id="btn-rot-90" class="mini-btn" type="button">Y轴 +90°</button>
+              <button id="btn-rot-180" class="mini-btn" type="button">掉头 180°</button>
+              <button id="btn-reset-tr" class="mini-btn" type="button">重置变换</button>
             </div>
             <button id="btn-clear-custom" class="mini-btn danger">恢复当前槽位内置模型</button>
           </section>
@@ -365,8 +417,15 @@ export class StudioUI {
           </section>
 
           <section class="drawer-section">
-            <div class="section-label">3. 6 通道 PBR 贴图热替换与导出</div>
-            <select id="material-select" class="mat-select"></select>
+            <div class="section-label">3. 写实 PBR 贴图库 & 6 通道热替换</div>
+            <select id="material-select" class="mat-select" aria-label="选择目标材质"></select>
+            <div class="preset-label">一键套用写实 PBR 材质包 (含法线 / 粗糙度 / AO)</div>
+            <div class="preset-grid" aria-label="写实 PBR 贴图预设">
+              ${PHOTOREAL_PRESETS.map(
+                (p) => `<button data-pbr-preset="${p.id}" class="mini-btn preset-btn">${p.label}</button>`
+              ).join('')}
+            </div>
+            <button id="btn-auto-derive-pbr" class="mini-btn derive-btn">由当前 Albedo 自动派生 Normal / Roughness / AO</button>
             <div id="channel-list" class="channel-list"></div>
           </section>
         </aside>
@@ -437,6 +496,7 @@ export class StudioUI {
     this.hudWrapper = this.root.querySelector('#hud-wrapper')!;
     this.restoreHudBtn = this.root.querySelector('#restore-hud-btn')!;
     this.backendBadge = this.root.querySelector('#backend-badge')!;
+    this.fpsBadge = this.root.querySelector('#fps-badge')!;
     this.pauseBtn = this.root.querySelector('#btn-pause')!;
     this.pausedBannerEl = this.root.querySelector('#paused-banner')!;
     this.speedValueEl = this.root.querySelector('#speed-value')!;
@@ -507,6 +567,27 @@ export class StudioUI {
         return;
       }
 
+      const pbrPresetBtn = target.closest<HTMLButtonElement>('button[data-pbr-preset]');
+      if (pbrPresetBtn?.dataset.pbrPreset) {
+        const entry = this.scannedMaterials[this.selectedMaterialIndex];
+        if (!entry) return;
+        const presetId = pbrPresetBtn.dataset.pbrPreset as PhotorealPresetId;
+        const meta = PHOTOREAL_PRESETS.find((p) => p.id === presetId);
+        void this.pbr
+          .applyPhotorealPresetToMaterial(entry.material, presetId)
+          .then((ok) => {
+            if (ok) {
+              this.showToast(`已将「${meta?.label ?? presetId}」应用至 ${entry.materialName}`);
+            } else {
+              this.showToast('写实贴图应用失败');
+            }
+          })
+          .catch((err: Error) => {
+            this.showToast(`贴图加载失败: ${err.message}`);
+          });
+        return;
+      }
+
       if (target.closest('[data-action="rotate-now"]')) {
         this.controller.triggerDesktopRotation();
       }
@@ -565,18 +646,31 @@ export class StudioUI {
     const dropzone = this.root.querySelector<HTMLElement>('#model-dropzone')!;
     const handleModelFile = async (file: File) => {
       try {
-        const transform = this.transformBySlot[this.activeImportSlot];
+        const neutralTransform: TransformOverride = {
+          offsetX: 0,
+          offsetY: 0,
+          offsetZ: 0,
+          scale: 1,
+          rotationY: 0,
+        };
+        this.transformBySlot[this.activeImportSlot] = neutralTransform;
+        this.syncSlidersFromSlot();
+
         const normalized = await this.io.importModelFile(
           file,
           this.activeImportSlot,
           this.activeImportSlot === 'character'
             ? this.controller.getPlayerRig().state.characterId
             : this.controller.getPlayerRig().state.vehicleId,
-          transform
+          neutralTransform
         );
-        this.controller.setCustomSlotMesh(this.activeImportSlot, normalized, transform);
+        this.controller.setCustomSlotMesh(this.activeImportSlot, normalized, neutralTransform);
         this.refreshMaterialList();
-        this.showToast(`已导入 ${file.name} 至${this.activeImportSlot === 'character' ? '角色' : '载具'}槽位`);
+        this.showToast(
+          this.activeImportSlot === 'vehicle'
+            ? `已导入 ${file.name} (已自动校准比例与贴地高度)`
+            : `已导入 ${file.name} 至角色槽位`
+        );
       } catch (err) {
         this.showToast(`导入失败: ${(err as Error).message}`);
       }
@@ -600,6 +694,20 @@ export class StudioUI {
       if (file) void handleModelFile(file);
     });
 
+    const applyAndPersistTransform = (tr: TransformOverride) => {
+      this.transformBySlot[this.activeImportSlot] = tr;
+      this.syncSlidersFromSlot();
+      this.controller.updateCustomTransform(this.activeImportSlot, tr);
+      if (this.persistTransformTimer !== null) {
+        window.clearTimeout(this.persistTransformTimer);
+      }
+      const slotSnapshot = this.activeImportSlot;
+      const trSnapshot = { ...tr };
+      this.persistTransformTimer = window.setTimeout(() => {
+        void this.io.updateCustomAssetTransform(slotSnapshot, trSnapshot).catch(() => undefined);
+      }, 220);
+    };
+
     // Transform sliders
     const updateSliders = () => {
       const tr: TransformOverride = {
@@ -609,15 +717,36 @@ export class StudioUI {
         scale: Number((this.root.querySelector('#tr-scale') as HTMLInputElement).value),
         rotationY: Number((this.root.querySelector('#tr-rot') as HTMLInputElement).value),
       };
-      this.transformBySlot[this.activeImportSlot] = tr;
-      this.controller.updateCustomTransform(this.activeImportSlot, tr);
+      applyAndPersistTransform(tr);
     };
     ['#tr-ox', '#tr-oy', '#tr-oz', '#tr-scale', '#tr-rot'].forEach((sel) => {
       this.root.querySelector(sel)?.addEventListener('input', updateSliders);
     });
 
+    const rotateYawBy = (deltaDeg: number) => {
+      const cur = this.transformBySlot[this.activeImportSlot];
+      let next = cur.rotationY + deltaDeg;
+      while (next > 180) next -= 360;
+      while (next < -180) next += 360;
+      applyAndPersistTransform({ ...cur, rotationY: next });
+    };
+
+    this.root.querySelector('#btn-rot-90')?.addEventListener('click', () => rotateYawBy(90));
+    this.root.querySelector('#btn-rot-180')?.addEventListener('click', () => rotateYawBy(180));
+    this.root.querySelector('#btn-reset-tr')?.addEventListener('click', () => {
+      applyAndPersistTransform({ offsetX: 0, offsetY: 0, offsetZ: 0, scale: 1, rotationY: 0 });
+    });
+
     this.root.querySelector('#btn-clear-custom')?.addEventListener('click', async () => {
       await this.io.db.deleteCustomAsset(this.activeImportSlot).catch(() => undefined);
+      this.transformBySlot[this.activeImportSlot] = {
+        offsetX: 0,
+        offsetY: 0,
+        offsetZ: 0,
+        scale: 1,
+        rotationY: 0,
+      };
+      this.syncSlidersFromSlot();
       this.controller.setCustomSlotMesh(this.activeImportSlot, null);
       this.refreshMaterialList();
       this.showToast('已恢复默认内置模型');
@@ -662,7 +791,61 @@ export class StudioUI {
       this.renderChannelRows();
     });
 
+    this.root.querySelector('#btn-auto-derive-pbr')?.addEventListener('click', () => {
+      const entry = this.scannedMaterials[this.selectedMaterialIndex];
+      if (!entry) return;
+      const albedoMap = entry.material.map;
+      const source = this.extractTextureImageSource(albedoMap);
+      if (!source) {
+        this.showToast('当前材质无 Albedo 贴图可供派生');
+        return;
+      }
+      const derived = this.pbr.deriveTexturesFromImage(source, {
+        normalStrength: 1.7,
+        roughnessMin: 0.45,
+        roughnessMax: 0.92,
+        aoStrength: 0.55,
+      });
+      const repeat = albedoMap?.repeat.clone() ?? new THREE.Vector2(1, 1);
+      for (const tex of [derived.normal, derived.roughness, derived.ao]) {
+        tex.repeat.copy(repeat);
+        tex.needsUpdate = true;
+      }
+      PbrTextureFactory.applyChannelTexture(entry.material, 'normal', derived.normal);
+      PbrTextureFactory.applyChannelTexture(entry.material, 'roughness', derived.roughness);
+      PbrTextureFactory.applyChannelTexture(entry.material, 'ao', derived.ao);
+      this.showToast(`已由 Albedo 派生 ${entry.materialName} 法线/粗糙度/AO`);
+    });
+
     this.bindTouchControls();
+  }
+
+  private extractTextureImageSource(
+    tex: THREE.Texture | null
+  ): HTMLImageElement | HTMLCanvasElement | null {
+    if (!tex?.image) return null;
+    const img = tex.image as
+      | HTMLImageElement
+      | HTMLCanvasElement
+      | { data?: Uint8Array | Uint8ClampedArray; width?: number; height?: number };
+    if (typeof HTMLImageElement !== 'undefined' && img instanceof HTMLImageElement) {
+      return img.complete && img.naturalWidth > 0 ? img : null;
+    }
+    if (typeof HTMLCanvasElement !== 'undefined' && img instanceof HTMLCanvasElement) {
+      return img.width > 0 && img.height > 0 ? img : null;
+    }
+    if ('data' in img && img.data && img.width && img.height && typeof document !== 'undefined') {
+      const canvas = document.createElement('canvas');
+      canvas.width = img.width;
+      canvas.height = img.height;
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return null;
+      const clamped = new Uint8ClampedArray(img.data.length);
+      clamped.set(img.data);
+      ctx.putImageData(new ImageData(clamped, img.width, img.height), 0, 0);
+      return canvas;
+    }
+    return null;
   }
 
   private syncSlidersFromSlot(): void {
@@ -672,6 +855,16 @@ export class StudioUI {
     (this.root.querySelector('#tr-oz') as HTMLInputElement).value = String(tr.offsetZ);
     (this.root.querySelector('#tr-scale') as HTMLInputElement).value = String(tr.scale);
     (this.root.querySelector('#tr-rot') as HTMLInputElement).value = String(tr.rotationY);
+
+    const setVal = (sel: string, text: string) => {
+      const el = this.root.querySelector(sel);
+      if (el) el.textContent = text;
+    };
+    setVal('#val-ox', `${tr.offsetX.toFixed(2)}m`);
+    setVal('#val-oy', `${tr.offsetY.toFixed(2)}m`);
+    setVal('#val-oz', `${tr.offsetZ.toFixed(2)}m`);
+    setVal('#val-scale', `${tr.scale.toFixed(2)}x`);
+    setVal('#val-rot', `${Math.round(tr.rotationY)}°`);
   }
 
   private renderChannelRows(): void {

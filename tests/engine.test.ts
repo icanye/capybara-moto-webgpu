@@ -25,6 +25,24 @@ describe('EnvironmentBuilder & ParticleSystem', () => {
     expect(env.trackGroup.visible).toBe(false);
     expect(env.arenaGroup.visible).toBe(true);
 
+    // Verify every boost pad faces upward (+Y) and its chevron tip (+Y in local plane UV) aligns with rider forward heading
+    for (const padData of env.boostPads) {
+      const padMesh = env.trackGroup.getObjectByName(`BoostPad_${padData.id}`) as THREE.Mesh;
+      expect(padMesh).toBeTruthy();
+      padMesh.updateMatrixWorld(true);
+      const rotMat = new THREE.Matrix4().extractRotation(padMesh.matrixWorld);
+      const worldNormal = new THREE.Vector3(0, 0, 1).applyMatrix4(rotMat).normalize();
+      const chevronTipDir = new THREE.Vector3(0, 1, 0).applyMatrix4(rotMat).normalize();
+      const riderForward = new THREE.Vector3(
+        Math.sin(padData.heading),
+        0,
+        Math.cos(padData.heading)
+      ).normalize();
+
+      expect(worldNormal.y).toBeGreaterThan(0.999);
+      expect(chevronTipDir.dot(riderForward)).toBeGreaterThan(0.999);
+    }
+
     // Energy orb respawns after cooldown
     const orb = env.energyOrbs[0];
     orb.active = false;

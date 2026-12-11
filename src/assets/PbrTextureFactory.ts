@@ -1,5 +1,12 @@
 import * as THREE from 'three';
 import type { PbrChannel, PbrChannelMap, PbrMaterialPreset } from '../types';
+import {
+  derivePbrMapsFromRgba,
+  PHOTOREAL_PRESETS,
+  PHOTOREAL_URLS,
+  type DerivePbrOptions,
+  type PhotorealPresetId,
+} from './photorealTextures';
 
 /** Deterministic pseudo-random hash for procedural PBR synthesis */
 function hash2D(x: number, y: number, seed: number): number {
@@ -488,8 +495,118 @@ export class PbrTextureFactory {
       emissive: makeDataTexture(emissiveData, size, true, repeat, repeat, this.maxAnisotropy),
     };
 
+    if (canUseCanvas2D() && size >= 128) {
+      this.hydrateBundleWithPhotorealImage(bundle, preset, size, baseColorHex);
+    }
+
     this.cache.set(cacheKey, bundle);
     return bundle;
+  }
+
+  /**
+   * WebGPU-safe in-place hydration: loads a bundled photorealistic seamless JPG and
+   * updates the existing fixed-size DataTexture RGBA buffers (Albedo + derived Sobel
+   * Normal + Micro-Roughness + Cavity AO) in place without reallocating GPU textures.
+   */
+  private hydrateBundleWithPhotorealImage(
+    bundle: PbrChannelMap,
+    preset: PbrMaterialPreset,
+    size: number,
+    baseColorHex?: number
+  ): void {
+    let url: string | null = null;
+    let deriveOpts: DerivePbrOptions = {};
+    let gradeMode: 'natural' | 'koala_grey' | 'bear_dark' | 'tint' = 'natural';
+
+    switch (preset) {
+      case 'fur_capybara':
+        url = PHOTOREAL_URLS.capybara_fur;
+        deriveOpts = { normalStrength: 1.85, roughnessMin: 0.72, roughnessMax: 0.95, aoStrength: 0.56 };
+        gradeMode = baseColorHex && baseColorHex !== 0x723b1d ? 'tint' : 'natural';
+        break;
+      case 'fur_koala':
+        url = PHOTOREAL_URLS.capybara_fur;
+        deriveOpts = { normalStrength: 1.65, roughnessMin: 0.8, roughnessMax: 0.97, aoStrength: 0.5 };
+        gradeMode = 'koala_grey';
+        break;
+      case 'fur_bear':
+        url = PHOTOREAL_URLS.capybara_fur;
+        deriveOpts = { normalStrength: 1.95, roughnessMin: 0.68, roughnessMax: 0.93, aoStrength: 0.6 };
+        gradeMode = 'bear_dark';
+        break;
+      case 'feathers_pelican':
+        url = PHOTOREAL_URLS.pelican_feathers;
+        deriveOpts = { normalStrength: 1.55, roughnessMin: 0.52, roughnessMax: 0.84, aoStrength: 0.48 };
+        gradeMode = 'natural';
+        break;
+      case 'carbon_fiber':
+        url = PHOTOREAL_URLS.carbon_weave;
+        deriveOpts = { normalStrength: 1.35, roughnessMin: 0.2, roughnessMax: 0.45, aoStrength: 0.45 };
+        gradeMode = 'natural';
+        break;
+      case 'asphalt_road':
+        url = PHOTOREAL_URLS.asphalt_road;
+        deriveOpts = { normalStrength: 1.55, roughnessMin: 0.66, roughnessMax: 0.95, aoStrength: 0.52 };
+        gradeMode = 'natural';
+        break;
+      default:
+        return;
+    }
+
+    if (!url || typeof Image === 'undefined') return;
+    const targetTint = baseColorHex !== undefined ? new THREE.Color(baseColorHex) : null;
+
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.onload = () => {
+      const c = document.createElement('canvas');
+      c.width = size;
+      c.height = size;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      if (!ctx) return;
+
+      ctx.drawImage(img, 0, 0, size, size);
+      const imgData = ctx.getImageData(0, 0, size, size);
+      const px = imgData.data;
+
+      if (gradeMode === 'koala_grey') {
+        for (let i = 0; i < px.length; i += 4) {
+          const lum = px[i] * 0.34 + px[i + 1] * 0.44 + px[i + 2] * 0.22;
+          const v = Math.min(198, lum * 0.86 + 24);
+          px[i] = clampByte(v * 0.94);
+          px[i + 1] = clampByte(v * 0.97);
+          px[i + 2] = clampByte(v * 1.03);
+        }
+      } else if (gradeMode === 'bear_dark') {
+        for (let i = 0; i < px.length; i += 4) {
+          const lum = px[i] * 0.36 + px[i + 1] * 0.42 + px[i + 2] * 0.22;
+          const v = Math.max(14, Math.min(110, lum * 0.44 + 12));
+          px[i] = clampByte(v * 0.98);
+          px[i + 1] = clampByte(v * 0.99);
+          px[i + 2] = clampByte(v * 1.08);
+        }
+      } else if (gradeMode === 'tint' && targetTint) {
+        for (let i = 0; i < px.length; i += 4) {
+          const lum = (px[i] * 0.3 + px[i + 1] * 0.59 + px[i + 2] * 0.11) / 255;
+          const lift = 0.55 + lum * 0.95;
+          px[i] = clampByte(targetTint.r * 255 * lift);
+          px[i + 1] = clampByte(targetTint.g * 255 * lift);
+          px[i + 2] = clampByte(targetTint.b * 255 * lift);
+        }
+      }
+
+      const derived = derivePbrMapsFromRgba(px, size, size, deriveOpts);
+      (bundle.albedo.image.data as Uint8Array).set(px);
+      (bundle.normal.image.data as Uint8Array).set(derived.normal);
+      (bundle.roughness.image.data as Uint8Array).set(derived.roughness);
+      (bundle.ao.image.data as Uint8Array).set(derived.ao);
+
+      bundle.albedo.needsUpdate = true;
+      bundle.normal.needsUpdate = true;
+      bundle.roughness.needsUpdate = true;
+      bundle.ao.needsUpdate = true;
+    };
+    img.src = url;
   }
 
   public createPhysicalMaterial(
@@ -580,107 +697,88 @@ export class PbrTextureFactory {
   }
 
   /**
-   * High-resolution procedural Coastal Highway Road Albedo + Roughness + Normal maps.
-   * Includes crisp double-yellow center divider, white edge lines, aggregate grit, and
-   * polished tire-track roughness bands that catch golden sunset speculars!
+   * High-resolution photorealistic Coastal Highway Road Albedo + Roughness + Normal + AO maps.
+   * Hydrates seamlessly in-place from the bundled coarse granite-asphalt photograph, derives
+   * pixel-aligned Sobel normal/roughness/AO maps, and composites weathered coastal lane stripes
+   * and rubber tire-wear tracks on top so aggregate grit shows organically through paint.
    */
   public getCoastalRoadTextures(): {
     map: THREE.Texture | null;
     roughnessMap: THREE.Texture | null;
     normalMap: THREE.Texture | null;
+    aoMap: THREE.Texture | null;
   } {
-    if (!canUseCanvas2D()) return { map: null, roughnessMap: null, normalMap: null };
+    if (!canUseCanvas2D()) {
+      return { map: null, roughnessMap: null, normalMap: null, aoMap: null };
+    }
     if (this.proceduralCache.has('road_albedo')) {
       return {
         map: this.proceduralCache.get('road_albedo')!,
         roughnessMap: this.proceduralCache.get('road_rough')!,
         normalMap: this.proceduralCache.get('road_normal')!,
+        aoMap: this.proceduralCache.get('road_ao')!,
       };
     }
 
-    const w = 512;
-    const h = 512;
+    const size = 512;
     const albedoCanvas = document.createElement('canvas');
-    albedoCanvas.width = w;
-    albedoCanvas.height = h;
-    const ctx = albedoCanvas.getContext('2d')!;
+    albedoCanvas.width = size;
+    albedoCanvas.height = size;
+    const ctx = albedoCanvas.getContext('2d', { willReadFrequently: true })!;
 
-    const roughCanvas = document.createElement('canvas');
-    roughCanvas.width = w;
-    roughCanvas.height = h;
-    const rCtx = roughCanvas.getContext('2d')!;
+    const paintRoadMarkings = (targetCtx: CanvasRenderingContext2D) => {
+      // Subtle dark rubber wheel-track lanes
+      const lanes = [size * 0.24, size * 0.36, size * 0.64, size * 0.76];
+      for (const lx of lanes) {
+        const grad = targetCtx.createLinearGradient(lx - 28, 0, lx + 28, 0);
+        grad.addColorStop(0, 'rgba(10, 12, 16, 0)');
+        grad.addColorStop(0.5, 'rgba(10, 12, 16, 0.32)');
+        grad.addColorStop(1, 'rgba(10, 12, 16, 0)');
+        targetCtx.fillStyle = grad;
+        targetCtx.fillRect(lx - 28, 0, 56, size);
+      }
 
-    // Base rich coastal asphalt tone (deep slate charcoal)
-    ctx.fillStyle = '#232831';
-    ctx.fillRect(0, 0, w, h);
+      // Weathered shoulder white stripes (slightly translucent so tarmac grit shows through)
+      targetCtx.fillStyle = 'rgba(232, 235, 238, 0.78)';
+      targetCtx.fillRect(size * 0.045, 0, 9, size);
+      targetCtx.fillRect(size * 0.955 - 9, 0, 9, size);
 
-    // Calibrated matte-satin asphalt roughness (0.86 base, 0.74 in tire wear tracks)
-    rCtx.fillStyle = '#dcdcdc';
-    rCtx.fillRect(0, 0, w, h);
+      // Warm weathered double-yellow dashed center divider
+      targetCtx.fillStyle = 'rgba(226, 178, 56, 0.84)';
+      for (let dash = 0; dash < 4; dash++) {
+        const y0 = dash * (size / 4) + 18;
+        targetCtx.fillRect(size * 0.5 - 7, y0, 5, size / 4 - 46);
+        targetCtx.fillRect(size * 0.5 + 2, y0, 5, size / 4 - 46);
+      }
 
-    // Subtle dark rubber wheel-track lanes with slightly smoother satin sheen
-    const lanes = [w * 0.24, w * 0.36, w * 0.64, w * 0.76];
-    for (const lx of lanes) {
-      const grad = ctx.createLinearGradient(lx - 26, 0, lx + 26, 0);
-      grad.addColorStop(0, 'rgba(14, 17, 22, 0)');
-      grad.addColorStop(0.5, 'rgba(14, 17, 22, 0.26)');
-      grad.addColorStop(1, 'rgba(14, 17, 22, 0)');
-      ctx.fillStyle = grad;
-      ctx.fillRect(lx - 26, 0, 52, h);
+      // Subtle tar-sealed longitudinal center seam
+      targetCtx.fillStyle = 'rgba(12, 14, 18, 0.36)';
+      targetCtx.fillRect(size * 0.5 - 1, 0, 2, size);
+    };
 
-      const rGrad = rCtx.createLinearGradient(lx - 28, 0, lx + 28, 0);
-      rGrad.addColorStop(0, 'rgba(190, 190, 190, 0)');
-      rGrad.addColorStop(0.5, 'rgba(175, 175, 175, 0.45)');
-      rGrad.addColorStop(1, 'rgba(190, 190, 190, 0)');
-      rCtx.fillStyle = rGrad;
-      rCtx.fillRect(lx - 28, 0, 56, h);
-    }
-
-    // Fine micro-aggregate gravel noise + subtle tarmac tonal variation
-    const imgData = ctx.getImageData(0, 0, w, h);
-    const rImgData = rCtx.getImageData(0, 0, w, h);
-    const heightField = new Float32Array(256 * 256);
-
-    for (let y = 0; y < h; y++) {
-      for (let x = 0; x < w; x++) {
-        const p = (y * w + x) * 4;
-        const n1 = tileableFbm(x / w, y / h, 24, 24, 17, 2);
+    // Synchronous Frame-0 procedural fallback so WebGPU never renders blank
+    ctx.fillStyle = '#252930';
+    ctx.fillRect(0, 0, size, size);
+    const initImg = ctx.getImageData(0, 0, size, size);
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x < size; x++) {
+        const p = (y * size + x) * 4;
+        const n1 = tileableFbm(x / size, y / size, 24, 24, 17, 2);
         const n2 = hash2D(x, y, 71);
-        const delta = (n1 - 0.5) * 14 + (n2 - 0.5) * 16;
-        imgData.data[p] = clampByte(imgData.data[p] + delta);
-        imgData.data[p + 1] = clampByte(imgData.data[p + 1] + delta);
-        imgData.data[p + 2] = clampByte(imgData.data[p + 2] + delta + 1);
-
-        const rDelta = (n1 - 0.5) * 18 + (n2 - 0.5) * 12;
-        const rv = clampByte(rImgData.data[p] + rDelta);
-        rImgData.data[p] = rv;
-        rImgData.data[p + 1] = rv;
-        rImgData.data[p + 2] = rv;
-
-        if ((x & 1) === 0 && (y & 1) === 0) {
-          heightField[(y >> 1) * 256 + (x >> 1)] = n1 * 0.45 + n2 * 0.55;
-        }
+        const d = (n1 - 0.5) * 16 + (n2 - 0.5) * 18;
+        initImg.data[p] = clampByte(initImg.data[p] + d);
+        initImg.data[p + 1] = clampByte(initImg.data[p + 1] + d);
+        initImg.data[p + 2] = clampByte(initImg.data[p + 2] + d + 1);
       }
     }
-    ctx.putImageData(imgData, 0, 0);
-    rCtx.putImageData(rImgData, 0, 0);
-
-    // Crisp weathered white shoulder edge stripes
-    ctx.fillStyle = 'rgba(240, 244, 248, 0.86)';
-    ctx.fillRect(w * 0.045, 0, 9, h);
-    ctx.fillRect(w * 0.955 - 9, 0, 9, h);
-
-    // Warm sunlit dashed center divider line (classic coastal highway)
-    ctx.fillStyle = 'rgba(244, 198, 68, 0.9)';
-    for (let dash = 0; dash < 4; dash++) {
-      const y0 = dash * (h / 4) + 18;
-      ctx.fillRect(w * 0.5 - 7, y0, 5, h / 4 - 46);
-      ctx.fillRect(w * 0.5 + 2, y0, 5, h / 4 - 46);
-    }
-
-    // Subtle longitudinal seam weathering
-    ctx.fillStyle = 'rgba(14, 16, 20, 0.22)';
-    ctx.fillRect(w * 0.5 - 1, 0, 2, h);
+    ctx.putImageData(initImg, 0, 0);
+    const initDerived = derivePbrMapsFromRgba(initImg.data, size, size, {
+      normalStrength: 1.5,
+      roughnessMin: 0.66,
+      roughnessMax: 0.96,
+      aoStrength: 0.5,
+    });
+    paintRoadMarkings(ctx);
 
     const map = new THREE.CanvasTexture(albedoCanvas);
     map.colorSpace = THREE.SRGBColorSpace;
@@ -688,19 +786,79 @@ export class PbrTextureFactory {
     map.wrapT = THREE.RepeatWrapping;
     map.anisotropy = this.maxAnisotropy;
 
-    const roughnessMap = new THREE.CanvasTexture(roughCanvas);
-    roughnessMap.colorSpace = THREE.NoColorSpace;
-    roughnessMap.wrapS = THREE.RepeatWrapping;
-    roughnessMap.wrapT = THREE.RepeatWrapping;
-    roughnessMap.anisotropy = this.maxAnisotropy;
+    const normalMap = makeDataTexture(initDerived.normal, size, false, 1, 1, this.maxAnisotropy);
+    const roughnessMap = makeDataTexture(initDerived.roughness, size, false, 1, 1, this.maxAnisotropy);
+    const aoMap = makeDataTexture(initDerived.ao, size, false, 1, 1, this.maxAnisotropy);
 
-    const normalBytes = buildSobelNormalData(heightField, 256, 0.24);
-    const normalMap = makeDataTexture(normalBytes, 256, false, 1, 1, this.maxAnisotropy);
+    // Hydrate in-place with photorealistic seamless asphalt texture
+    if (typeof Image !== 'undefined') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        // Tile 4x4 across road width for fine-grained realistic highway tarmac aggregate
+        const tile = size / 4;
+        for (let ty = 0; ty < 4; ty++) {
+          for (let tx = 0; tx < 4; tx++) {
+            ctx.drawImage(img, tx * tile, ty * tile, tile, tile);
+          }
+        }
+
+        // Grounded dark charcoal asphalt grade with controlled pebble contrast so vehicles & markings pop
+        const basePixels = ctx.getImageData(0, 0, size, size);
+        for (let i = 0; i < basePixels.data.length; i += 4) {
+          const lum =
+            basePixels.data[i] * 0.299 +
+            basePixels.data[i + 1] * 0.587 +
+            basePixels.data[i + 2] * 0.114;
+          const compressed = 48 + (lum - 110) * 0.36;
+          basePixels.data[i] = clampByte(compressed * 0.95);
+          basePixels.data[i + 1] = clampByte(compressed * 0.98);
+          basePixels.data[i + 2] = clampByte(compressed * 1.04);
+        }
+        ctx.putImageData(basePixels, 0, 0);
+
+        const derived = derivePbrMapsFromRgba(basePixels.data, size, size, {
+          normalStrength: 1.15,
+          roughnessMin: 0.68,
+          roughnessMax: 0.96,
+          aoStrength: 0.45,
+        });
+
+        // Subtle satin polish in tire-wear tracks inside roughness channel
+        for (let y = 0; y < size; y++) {
+          for (const laneNorm of [0.24, 0.36, 0.64, 0.76]) {
+            const cx = Math.floor(laneNorm * size);
+            for (let dx = -22; dx <= 22; dx++) {
+              const x = (cx + dx + size) % size;
+              const falloff = 1 - Math.abs(dx) / 23;
+              const p = (y * size + x) * 4;
+              const v = clampByte(derived.roughness[p] * (1 - falloff * 0.16));
+              derived.roughness[p] = v;
+              derived.roughness[p + 1] = v;
+              derived.roughness[p + 2] = v;
+            }
+          }
+        }
+
+        paintRoadMarkings(ctx);
+
+        (normalMap.image.data as Uint8Array).set(derived.normal);
+        (roughnessMap.image.data as Uint8Array).set(derived.roughness);
+        (aoMap.image.data as Uint8Array).set(derived.ao);
+
+        map.needsUpdate = true;
+        normalMap.needsUpdate = true;
+        roughnessMap.needsUpdate = true;
+        aoMap.needsUpdate = true;
+      };
+      img.src = PHOTOREAL_URLS.asphalt_road;
+    }
 
     this.proceduralCache.set('road_albedo', map);
     this.proceduralCache.set('road_rough', roughnessMap);
     this.proceduralCache.set('road_normal', normalMap);
-    return { map, roughnessMap, normalMap };
+    this.proceduralCache.set('road_ao', aoMap);
+    return { map, roughnessMap, normalMap, aoMap };
   }
 
   /**
@@ -714,20 +872,31 @@ export class PbrTextureFactory {
     const c = document.createElement('canvas');
     c.width = 128;
     c.height = 256;
-    const ctx = c.getContext('2d')!;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
 
-    ctx.fillStyle = '#cf2734';
+    ctx.fillStyle = '#b92632';
     ctx.fillRect(0, 0, 128, 128);
-    ctx.fillStyle = '#eceef2';
+    ctx.fillStyle = '#dcdad4';
     ctx.fillRect(0, 128, 128, 128);
 
-    // Subtle concrete bevel & tire scuff patina
+    // Concrete grain & tire rubber scuff weathering
+    const img = ctx.getImageData(0, 0, 128, 256);
+    for (let y = 0; y < 256; y++) {
+      for (let x = 0; x < 128; x++) {
+        const p = (y * 128 + x) * 4;
+        const grit = (hash2D(x, y, 211) - 0.5) * 20;
+        const scuff = x < 28 ? -(1 - x / 28) * 34 : 0;
+        img.data[p] = clampByte(img.data[p] + grit + scuff);
+        img.data[p + 1] = clampByte(img.data[p + 1] + grit + scuff);
+        img.data[p + 2] = clampByte(img.data[p + 2] + grit + scuff);
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
     for (let y = 0; y < 256; y += 8) {
-      ctx.fillStyle = 'rgba(0, 0, 0, 0.08)';
+      ctx.fillStyle = 'rgba(0, 0, 0, 0.1)';
       ctx.fillRect(0, y, 128, 2);
     }
-    ctx.fillStyle = 'rgba(20, 22, 26, 0.14)';
-    ctx.fillRect(0, 0, 18, 256);
 
     const tex = new THREE.CanvasTexture(c);
     tex.colorSpace = THREE.SRGBColorSpace;
@@ -739,67 +908,169 @@ export class PbrTextureFactory {
   }
 
   /**
-   * Mediterranean coastal limestone / concrete seawall parapet masonry texture + normal map.
+   * Helper: creates a cached 512x512 photorealistic PBR texture set hydrated in-place
+   * from a bundled photographic image with optional color grading.
    */
-  public getSeawallTextures(): { map: THREE.Texture | null; normalMap: THREE.Texture | null } {
-    if (!canUseCanvas2D()) return { map: null, normalMap: null };
-    if (this.proceduralCache.has('seawall_map')) {
+  private getPhotorealEnvironmentSet(
+    cachePrefix: string,
+    url: string,
+    fallbackHex: number,
+    options: DerivePbrOptions & {
+      repeatX?: number;
+      repeatY?: number;
+      brightness?: number;
+      tintHex?: number;
+    } = {}
+  ): {
+    map: THREE.Texture | null;
+    normalMap: THREE.Texture | null;
+    roughnessMap: THREE.Texture | null;
+    aoMap: THREE.Texture | null;
+  } {
+    if (!canUseCanvas2D()) {
+      return { map: null, normalMap: null, roughnessMap: null, aoMap: null };
+    }
+    if (this.proceduralCache.has(`${cachePrefix}_map`)) {
       return {
-        map: this.proceduralCache.get('seawall_map')!,
-        normalMap: this.proceduralCache.get('seawall_norm')!,
+        map: this.proceduralCache.get(`${cachePrefix}_map`)!,
+        normalMap: this.proceduralCache.get(`${cachePrefix}_norm`)!,
+        roughnessMap: this.proceduralCache.get(`${cachePrefix}_rough`)!,
+        aoMap: this.proceduralCache.get(`${cachePrefix}_ao`)!,
       };
     }
 
-    const size = 256;
+    const size = 512;
     const c = document.createElement('canvas');
     c.width = size;
     c.height = size;
-    const ctx = c.getContext('2d')!;
-
-    ctx.fillStyle = '#cfc7ba';
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    const fallbackColor = new THREE.Color(fallbackHex);
+    ctx.fillStyle = `#${fallbackColor.getHexString()}`;
     ctx.fillRect(0, 0, size, size);
 
-    const heightField = new Float32Array(size * size);
-    const img = ctx.getImageData(0, 0, size, size);
-
+    const initImg = ctx.getImageData(0, 0, size, size);
     for (let y = 0; y < size; y++) {
       for (let x = 0; x < size; x++) {
-        const u = x / size;
-        const v = y / size;
-        const n = tileableFbm(u, v, 8, 8, 131, 3);
-        const grain = hash2D(x, y, 137);
-
-        // Clean ashlar architectural stone joints
-        const row = Math.floor(u * 3);
-        const jointU = Math.abs(((u * 3) % 1) - 0.5) > 0.46;
-        const jointV = Math.abs((((v * 4) + (row % 2) * 0.5) % 1) - 0.5) > 0.47;
-        const isMortar = jointU || jointV;
-
-        const h = isMortar ? 0.18 : 0.62 + n * 0.25 + grain * 0.08;
-        heightField[y * size + x] = h;
-
         const p = (y * size + x) * 4;
-        const tone = isMortar ? 0.78 : 0.92 + n * 0.14;
-        img.data[p] = clampByte(208 * tone + (grain - 0.5) * 10);
-        img.data[p + 1] = clampByte(200 * tone + (grain - 0.5) * 10);
-        img.data[p + 2] = clampByte(188 * tone + (grain - 0.5) * 10);
-        img.data[p + 3] = 255;
+        const n = tileableFbm(x / size, y / size, 12, 12, 131, 3);
+        const delta = (n - 0.5) * 28;
+        initImg.data[p] = clampByte(initImg.data[p] + delta);
+        initImg.data[p + 1] = clampByte(initImg.data[p + 1] + delta);
+        initImg.data[p + 2] = clampByte(initImg.data[p + 2] + delta);
       }
     }
-    ctx.putImageData(img, 0, 0);
+    ctx.putImageData(initImg, 0, 0);
+
+    const initDerived = derivePbrMapsFromRgba(initImg.data, size, size, options);
+    const rx = options.repeatX ?? 1;
+    const ry = options.repeatY ?? 1;
 
     const map = new THREE.CanvasTexture(c);
     map.colorSpace = THREE.SRGBColorSpace;
     map.wrapS = THREE.RepeatWrapping;
     map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(rx, ry);
     map.anisotropy = this.maxAnisotropy;
 
-    const normalBytes = buildSobelNormalData(heightField, size, 0.7);
-    const normalMap = makeDataTexture(normalBytes, size, false, 1, 1, this.maxAnisotropy);
+    const normalMap = makeDataTexture(initDerived.normal, size, false, rx, ry, this.maxAnisotropy);
+    const roughnessMap = makeDataTexture(initDerived.roughness, size, false, rx, ry, this.maxAnisotropy);
+    const aoMap = makeDataTexture(initDerived.ao, size, false, rx, ry, this.maxAnisotropy);
 
-    this.proceduralCache.set('seawall_map', map);
-    this.proceduralCache.set('seawall_norm', normalMap);
-    return { map, normalMap };
+    if (typeof Image !== 'undefined') {
+      const tint = options.tintHex !== undefined ? new THREE.Color(options.tintHex) : null;
+      const brightness = options.brightness ?? 1.0;
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0, size, size);
+        const pxData = ctx.getImageData(0, 0, size, size);
+        if (brightness !== 1.0 || tint) {
+          const tr = tint ? tint.r : 1;
+          const tg = tint ? tint.g : 1;
+          const tb = tint ? tint.b : 1;
+          for (let i = 0; i < pxData.data.length; i += 4) {
+            pxData.data[i] = clampByte(pxData.data[i] * brightness * tr);
+            pxData.data[i + 1] = clampByte(pxData.data[i + 1] * brightness * tg);
+            pxData.data[i + 2] = clampByte(pxData.data[i + 2] * brightness * tb);
+          }
+          ctx.putImageData(pxData, 0, 0);
+        }
+
+        const derived = derivePbrMapsFromRgba(pxData.data, size, size, options);
+        (normalMap.image.data as Uint8Array).set(derived.normal);
+        (roughnessMap.image.data as Uint8Array).set(derived.roughness);
+        (aoMap.image.data as Uint8Array).set(derived.ao);
+
+        map.needsUpdate = true;
+        normalMap.needsUpdate = true;
+        roughnessMap.needsUpdate = true;
+        aoMap.needsUpdate = true;
+      };
+      img.src = url;
+    }
+
+    this.proceduralCache.set(`${cachePrefix}_map`, map);
+    this.proceduralCache.set(`${cachePrefix}_norm`, normalMap);
+    this.proceduralCache.set(`${cachePrefix}_rough`, roughnessMap);
+    this.proceduralCache.set(`${cachePrefix}_ao`, aoMap);
+    return { map, normalMap, roughnessMap, aoMap };
+  }
+
+  /**
+   * Mediterranean coastal limestone / stone seawall parapet masonry PBR set.
+   */
+  public getSeawallTextures(): {
+    map: THREE.Texture | null;
+    normalMap: THREE.Texture | null;
+    roughnessMap: THREE.Texture | null;
+    aoMap: THREE.Texture | null;
+  } {
+    return this.getPhotorealEnvironmentSet('seawall', PHOTOREAL_URLS.limestone_wall, 0xc4bcae, {
+      normalStrength: 2.15,
+      roughnessMin: 0.74,
+      roughnessMax: 0.97,
+      aoStrength: 0.65,
+      brightness: 0.94,
+    });
+  }
+
+  /**
+   * Photorealistic Mediterranean coastal ground (dry grass, limestone dirt, pebbles) PBR set.
+   */
+  public getCoastalTerrainTextures(): {
+    map: THREE.Texture | null;
+    normalMap: THREE.Texture | null;
+    roughnessMap: THREE.Texture | null;
+    aoMap: THREE.Texture | null;
+  } {
+    return this.getPhotorealEnvironmentSet('coastal_terrain', PHOTOREAL_URLS.coastal_ground, 0x8f8a6e, {
+      normalStrength: 1.9,
+      roughnessMin: 0.78,
+      roughnessMax: 0.98,
+      aoStrength: 0.6,
+      brightness: 0.98,
+    });
+  }
+
+  /**
+   * Weathered coastal shoreline boulder stone PBR set.
+   */
+  public getBoulderTextures(): {
+    map: THREE.Texture | null;
+    normalMap: THREE.Texture | null;
+    roughnessMap: THREE.Texture | null;
+    aoMap: THREE.Texture | null;
+  } {
+    return this.getPhotorealEnvironmentSet('coastal_boulder', PHOTOREAL_URLS.limestone_wall, 0x7b756b, {
+      normalStrength: 2.3,
+      roughnessMin: 0.8,
+      roughnessMax: 0.98,
+      aoStrength: 0.68,
+      brightness: 0.72,
+      tintHex: 0xd0cec6,
+      repeatX: 2,
+      repeatY: 2,
+    });
   }
 
   /**
@@ -905,55 +1176,111 @@ export class PbrTextureFactory {
   }
 
   /**
-   * High-tech dark radial arena deck for Takedown mode.
+   * High-tech dark tarmac + architectural cyber deck for Takedown Arena.
    */
-  public getArenaFloorTexture(): THREE.Texture | null {
-    if (!canUseCanvas2D()) return null;
-    const cached = this.proceduralCache.get('arena_floor');
-    if (cached) return cached;
+  public getArenaFloorTextures(): {
+    map: THREE.Texture | null;
+    normalMap: THREE.Texture | null;
+    roughnessMap: THREE.Texture | null;
+  } {
+    if (!canUseCanvas2D()) return { map: null, normalMap: null, roughnessMap: null };
+    if (this.proceduralCache.has('arena_floor_map')) {
+      return {
+        map: this.proceduralCache.get('arena_floor_map')!,
+        normalMap: this.proceduralCache.get('arena_floor_norm')!,
+        roughnessMap: this.proceduralCache.get('arena_floor_rough')!,
+      };
+    }
 
     const s = 512;
     const c = document.createElement('canvas');
     c.width = s;
     c.height = s;
-    const ctx = c.getContext('2d')!;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+
+    const drawCyberOverlay = () => {
+      ctx.strokeStyle = 'rgba(94, 130, 180, 0.22)';
+      ctx.lineWidth = 2;
+      const step = 64;
+      for (let i = 0; i <= s; i += step) {
+        ctx.beginPath();
+        ctx.moveTo(i, 0);
+        ctx.lineTo(i, s);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.moveTo(0, i);
+        ctx.lineTo(s, i);
+        ctx.stroke();
+      }
+      ctx.strokeStyle = 'rgba(0, 229, 255, 0.26)';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(s, s);
+      ctx.moveTo(s, 0);
+      ctx.lineTo(0, s);
+      ctx.stroke();
+    };
 
     ctx.fillStyle = '#141926';
     ctx.fillRect(0, 0, s, s);
+    drawCyberOverlay();
 
-    // Subtle dark brushed metallic tile panels
-    ctx.strokeStyle = 'rgba(94, 130, 180, 0.16)';
-    ctx.lineWidth = 2;
-    const step = 64;
-    for (let i = 0; i <= s; i += step) {
-      ctx.beginPath();
-      ctx.moveTo(i, 0);
-      ctx.lineTo(i, s);
-      ctx.stroke();
-      ctx.beginPath();
-      ctx.moveTo(0, i);
-      ctx.lineTo(s, i);
-      ctx.stroke();
+    const initPx = ctx.getImageData(0, 0, s, s);
+    const initDerived = derivePbrMapsFromRgba(initPx.data, s, s, {
+      normalStrength: 1.3,
+      roughnessMin: 0.45,
+      roughnessMax: 0.85,
+      aoStrength: 0.45,
+    });
+
+    const map = new THREE.CanvasTexture(c);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(6, 6);
+    map.anisotropy = this.maxAnisotropy;
+
+    const normalMap = makeDataTexture(initDerived.normal, s, false, 6, 6, this.maxAnisotropy);
+    const roughnessMap = makeDataTexture(initDerived.roughness, s, false, 6, 6, this.maxAnisotropy);
+
+    if (typeof Image !== 'undefined') {
+      const img = new Image();
+      img.crossOrigin = 'anonymous';
+      img.onload = () => {
+        ctx.drawImage(img, 0, 0, s, s);
+        const px = ctx.getImageData(0, 0, s, s);
+        for (let i = 0; i < px.data.length; i += 4) {
+          px.data[i] = clampByte(px.data[i] * 0.46 + 8);
+          px.data[i + 1] = clampByte(px.data[i + 1] * 0.52 + 12);
+          px.data[i + 2] = clampByte(px.data[i + 2] * 0.66 + 20);
+        }
+        ctx.putImageData(px, 0, 0);
+        const derived = derivePbrMapsFromRgba(px.data, s, s, {
+          normalStrength: 1.6,
+          roughnessMin: 0.46,
+          roughnessMax: 0.86,
+          aoStrength: 0.5,
+        });
+        drawCyberOverlay();
+
+        (normalMap.image.data as Uint8Array).set(derived.normal);
+        (roughnessMap.image.data as Uint8Array).set(derived.roughness);
+        map.needsUpdate = true;
+        normalMap.needsUpdate = true;
+        roughnessMap.needsUpdate = true;
+      };
+      img.src = PHOTOREAL_URLS.asphalt_road;
     }
 
-    // Subtle diagonal cyber accents
-    ctx.strokeStyle = 'rgba(0, 229, 255, 0.22)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
-    ctx.moveTo(0, 0);
-    ctx.lineTo(s, s);
-    ctx.moveTo(s, 0);
-    ctx.lineTo(0, s);
-    ctx.stroke();
+    this.proceduralCache.set('arena_floor_map', map);
+    this.proceduralCache.set('arena_floor_norm', normalMap);
+    this.proceduralCache.set('arena_floor_rough', roughnessMap);
+    return { map, normalMap, roughnessMap };
+  }
 
-    const tex = new THREE.CanvasTexture(c);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(6, 6);
-    tex.anisotropy = this.maxAnisotropy;
-    this.proceduralCache.set('arena_floor', tex);
-    return tex;
+  public getArenaFloorTexture(): THREE.Texture | null {
+    return this.getArenaFloorTextures().map;
   }
 
   /**
@@ -982,34 +1309,236 @@ export class PbrTextureFactory {
   }
 
   /**
-   * Ringed coconut palm bark texture.
+   * Fibrous ringed coconut palm bark albedo + Sobel normal map.
    */
-  public getPalmBarkTexture(): THREE.Texture | null {
-    if (!canUseCanvas2D()) return null;
-    const cached = this.proceduralCache.get('palm_bark');
-    if (cached) return cached;
-
-    const c = document.createElement('canvas');
-    c.width = 128;
-    c.height = 256;
-    const ctx = c.getContext('2d')!;
-    ctx.fillStyle = '#8b6e52';
-    ctx.fillRect(0, 0, 128, 256);
-
-    for (let y = 0; y < 256; y += 16) {
-      ctx.fillStyle = 'rgba(54, 38, 24, 0.45)';
-      ctx.fillRect(0, y, 128, 4);
-      ctx.fillStyle = 'rgba(182, 152, 120, 0.25)';
-      ctx.fillRect(0, y + 4, 128, 3);
+  public getPalmBarkTextures(): { map: THREE.Texture | null; normalMap: THREE.Texture | null } {
+    if (!canUseCanvas2D()) return { map: null, normalMap: null };
+    if (this.proceduralCache.has('palm_bark')) {
+      return {
+        map: this.proceduralCache.get('palm_bark')!,
+        normalMap: this.proceduralCache.get('palm_bark_norm')!,
+      };
     }
 
-    const tex = new THREE.CanvasTexture(c);
-    tex.colorSpace = THREE.SRGBColorSpace;
-    tex.wrapS = THREE.RepeatWrapping;
-    tex.wrapT = THREE.RepeatWrapping;
-    tex.repeat.set(1, 5);
-    this.proceduralCache.set('palm_bark', tex);
-    return tex;
+    const w = 256;
+    const h = 256;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    ctx.fillStyle = '#735b45';
+    ctx.fillRect(0, 0, w, h);
+
+    const img = ctx.getImageData(0, 0, w, h);
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        const u = x / w;
+        const v = y / h;
+        const ring = Math.sin(v * Math.PI * 16 + Math.sin(u * Math.PI * 4) * 0.45);
+        const fiber = tileableFbm(u, v, 24, 6, 307, 3);
+        const grit = hash2D(x, y, 311);
+        const shade = 0.76 + (ring > 0.45 ? -0.22 : ring * 0.1) + fiber * 0.34 + (grit - 0.5) * 0.1;
+        const p = (y * w + x) * 4;
+        img.data[p] = clampByte(126 * shade);
+        img.data[p + 1] = clampByte(101 * shade);
+        img.data[p + 2] = clampByte(78 * shade);
+        img.data[p + 3] = 255;
+      }
+    }
+    ctx.putImageData(img, 0, 0);
+
+    const derived = derivePbrMapsFromRgba(img.data, w, h, {
+      normalStrength: 2.1,
+      roughnessMin: 0.82,
+      roughnessMax: 0.98,
+    });
+
+    const map = new THREE.CanvasTexture(c);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.RepeatWrapping;
+    map.wrapT = THREE.RepeatWrapping;
+    map.repeat.set(1, 5);
+    map.anisotropy = this.maxAnisotropy;
+
+    const normalMap = makeDataTexture(derived.normal, w, false, 1, 5, this.maxAnisotropy);
+
+    this.proceduralCache.set('palm_bark', map);
+    this.proceduralCache.set('palm_bark_norm', normalMap);
+    return { map, normalMap };
+  }
+
+  public getPalmBarkTexture(): THREE.Texture | null {
+    return this.getPalmBarkTextures().map;
+  }
+
+  /**
+   * Realistic pinnate coconut palm frond texture (serrated individual leaflets + central spine
+   * + fibrous veins + derived Sobel normal map) eliminating flat cartoon green planes.
+   */
+  public getPalmFrondTextures(): { map: THREE.Texture | null; normalMap: THREE.Texture | null } {
+    if (!canUseCanvas2D()) return { map: null, normalMap: null };
+    if (this.proceduralCache.has('palm_frond_map')) {
+      return {
+        map: this.proceduralCache.get('palm_frond_map')!,
+        normalMap: this.proceduralCache.get('palm_frond_norm')!,
+      };
+    }
+
+    const w = 256;
+    const h = 256;
+    const c = document.createElement('canvas');
+    c.width = w;
+    c.height = h;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    ctx.clearRect(0, 0, w, h);
+
+    // Central woody olive-yellow rachis spine
+    const spineGrad = ctx.createLinearGradient(0, 0, 0, h);
+    spineGrad.addColorStop(0, '#787e3c');
+    spineGrad.addColorStop(0.5, '#5f7631');
+    spineGrad.addColorStop(1, '#4b6829');
+    ctx.fillStyle = spineGrad;
+    ctx.fillRect(w * 0.5 - 4, 0, 8, h);
+
+    // 26 pairs of slender serrated palm leaflets radiating along the spine
+    const pairs = 26;
+    for (let i = 0; i < pairs; i++) {
+      const t = (i + 0.5) / pairs;
+      const yBase = t * h;
+      const env = Math.sin(Math.pow(t, 0.65) * Math.PI);
+      const bladeLen = (w * 0.47) * (0.35 + env * 0.65);
+
+      for (const side of [-1, 1]) {
+        const variation = hash2D(i, side + 2, 419);
+        const r = clampByte(42 + variation * 26 + t * 18);
+        const g = clampByte(88 + variation * 32 + (1 - t) * 14);
+        const b = clampByte(30 + variation * 14);
+        ctx.fillStyle = `rgb(${r}, ${g}, ${b})`;
+
+        ctx.beginPath();
+        ctx.moveTo(w * 0.5, yBase - 3.6);
+        ctx.quadraticCurveTo(
+          w * 0.5 + side * bladeLen * 0.55,
+          yBase - 2.2 + 3.5,
+          w * 0.5 + side * bladeLen,
+          yBase + 9.5
+        );
+        ctx.quadraticCurveTo(
+          w * 0.5 + side * bladeLen * 0.52,
+          yBase + 4.4,
+          w * 0.5,
+          yBase + 3.2
+        );
+        ctx.closePath();
+        ctx.fill();
+
+        // Crisp sunlit leaflet mid-vein highlight
+        ctx.strokeStyle = `rgba(145, 178, 86, 0.42)`;
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(w * 0.5, yBase);
+        ctx.lineTo(w * 0.5 + side * bladeLen * 0.9, yBase + 7.5);
+        ctx.stroke();
+      }
+    }
+
+    const img = ctx.getImageData(0, 0, w, h);
+    const derived = derivePbrMapsFromRgba(img.data, w, h, {
+      normalStrength: 1.8,
+      roughnessMin: 0.55,
+      roughnessMax: 0.85,
+    });
+
+    const map = new THREE.CanvasTexture(c);
+    map.colorSpace = THREE.SRGBColorSpace;
+    map.wrapS = THREE.ClampToEdgeWrapping;
+    map.wrapT = THREE.ClampToEdgeWrapping;
+    map.anisotropy = this.maxAnisotropy;
+
+    const normalMap = makeDataTexture(derived.normal, w, false, 1, 1, this.maxAnisotropy);
+    normalMap.wrapS = THREE.ClampToEdgeWrapping;
+    normalMap.wrapT = THREE.ClampToEdgeWrapping;
+
+    this.proceduralCache.set('palm_frond_map', map);
+    this.proceduralCache.set('palm_frond_norm', normalMap);
+    return { map, normalMap };
+  }
+
+  /**
+   * Derives synchronized Normal, Roughness, and AO textures from any loaded HTMLImageElement
+   * or HTMLCanvasElement in real time (used by Asset Studio for custom uploads & presets).
+   */
+  public deriveTexturesFromImage(
+    source: HTMLImageElement | HTMLCanvasElement,
+    options: DerivePbrOptions = {},
+    size = 512
+  ): {
+    albedo: THREE.CanvasTexture;
+    normal: THREE.DataTexture;
+    roughness: THREE.DataTexture;
+    ao: THREE.DataTexture;
+    dataUrl: string;
+  } {
+    const c = document.createElement('canvas');
+    c.width = size;
+    c.height = size;
+    const ctx = c.getContext('2d', { willReadFrequently: true })!;
+    ctx.drawImage(source, 0, 0, size, size);
+    const px = ctx.getImageData(0, 0, size, size);
+    const derived = derivePbrMapsFromRgba(px.data, size, size, options);
+
+    const albedo = new THREE.CanvasTexture(c);
+    albedo.colorSpace = THREE.SRGBColorSpace;
+    albedo.wrapS = THREE.RepeatWrapping;
+    albedo.wrapT = THREE.RepeatWrapping;
+    albedo.anisotropy = this.maxAnisotropy;
+
+    const normal = makeDataTexture(derived.normal, size, false, 1, 1, this.maxAnisotropy);
+    const roughness = makeDataTexture(derived.roughness, size, false, 1, 1, this.maxAnisotropy);
+    const ao = makeDataTexture(derived.ao, size, false, 1, 1, this.maxAnisotropy);
+
+    return { albedo, normal, roughness, ao, dataUrl: c.toDataURL('image/jpeg', 0.9) };
+  }
+
+  /**
+   * Applies one of the 6 bundled photorealistic PBR presets (Albedo + derived Normal/Roughness/AO)
+   * onto any target material in Asset Studio.
+   */
+  public async applyPhotorealPresetToMaterial(
+    material: THREE.MeshStandardMaterial | THREE.MeshPhysicalMaterial,
+    presetId: PhotorealPresetId
+  ): Promise<boolean> {
+    const meta = PHOTOREAL_PRESETS.find((p) => p.id === presetId);
+    if (!meta || !canUseCanvas2D() || typeof Image === 'undefined') return false;
+
+    const img = await new Promise<HTMLImageElement>((resolve, reject) => {
+      const el = new Image();
+      el.crossOrigin = 'anonymous';
+      el.onload = () => resolve(el);
+      el.onerror = () => reject(new Error(`Failed to load preset ${presetId}`));
+      el.src = meta.url;
+    });
+
+    const derived = this.deriveTexturesFromImage(img, {
+      normalStrength: meta.normalStrength,
+      roughnessMin: meta.roughnessMin,
+      roughnessMax: meta.roughnessMax,
+      aoStrength: meta.aoStrength,
+      invertRoughness: meta.invertRoughness,
+    });
+
+    const repeat = material.map?.repeat.clone() ?? new THREE.Vector2(2, 2);
+    for (const tex of [derived.albedo, derived.normal, derived.roughness, derived.ao]) {
+      tex.repeat.copy(repeat);
+      tex.needsUpdate = true;
+    }
+
+    material.color.setHex(0xffffff);
+    PbrTextureFactory.applyChannelTexture(material, 'albedo', derived.albedo);
+    PbrTextureFactory.applyChannelTexture(material, 'normal', derived.normal);
+    PbrTextureFactory.applyChannelTexture(material, 'roughness', derived.roughness);
+    PbrTextureFactory.applyChannelTexture(material, 'ao', derived.ao);
+    return true;
   }
 
   public static applyChannelTexture(
