@@ -1,0 +1,107 @@
+import './style.css';
+import { CharacterFactory } from './assets/CharacterFactory';
+import { PbrTextureFactory } from './assets/PbrTextureFactory';
+import { VehicleFactory } from './assets/VehicleFactory';
+import { EnvironmentBuilder } from './engine/EnvironmentBuilder';
+import { ParticleSystem } from './engine/ParticleSystem';
+import { RendererEngine } from './engine/RendererEngine';
+import { AudioSynth } from './gameplay/AudioSynth';
+import { GameController } from './gameplay/GameController';
+import { InputManager } from './gameplay/InputManager';
+import { AssetIOManager } from './io/AssetIOManager';
+import { StudioUI } from './ui/StudioUI';
+
+async function bootstrap(): Promise<void> {
+  const canvasContainer = document.getElementById('canvas-container');
+  const fadeOverlay = document.getElementById('fade-overlay');
+  const uiRoot = document.getElementById('ui-root');
+
+  if (!canvasContainer || !uiRoot) {
+    throw new Error('Missing #canvas-container or #ui-root in index.html');
+  }
+
+  const pbrFactory = new PbrTextureFactory(128);
+  const rendererEngine = new RendererEngine();
+  const backend = await rendererEngine.init(canvasContainer);
+
+  const characterFactory = new CharacterFactory(pbrFactory);
+  const vehicleFactory = new VehicleFactory(pbrFactory);
+  const environment = new EnvironmentBuilder(pbrFactory);
+  const particles = new ParticleSystem(600);
+  const audio = new AudioSynth();
+  const input = new InputManager();
+  const io = new AssetIOManager();
+
+  environment.attachToScene(rendererEngine.scene);
+  rendererEngine.scene.add(particles.points);
+
+  let ui: StudioUI | null = null;
+
+  const controller = new GameController({
+    characterFactory,
+    vehicleFactory,
+    environment,
+    particles,
+    audio,
+    callbacks: {
+      onScenePresetChange: (preset) => rendererEngine.applyScenePreset(preset),
+      onFadeOverlayChange: (opacity) => {
+        if (fadeOverlay) fadeOverlay.style.opacity = String(opacity);
+      },
+      onPlayerAssetRebuilt: () => {
+        ui?.refreshMaterialList();
+      },
+    },
+  });
+
+  rendererEngine.scene.add(controller.racersGroup);
+  input.bind();
+
+  ui = new StudioUI({
+    root: uiRoot,
+    controller,
+    input,
+    io,
+    audio,
+  });
+
+  // Restore any persisted custom models from IndexedDB
+  try {
+    const savedAssets = await io.db.listCustomAssets();
+    for (const saved of savedAssets) {
+      const normalized = await io.parseModelBuffer(saved.data, saved.fileName, saved.slot);
+      controller.setCustomSlotMesh(saved.slot, normalized, saved.transform);
+    }
+  } catch {
+    // Clean first run or IndexedDB disabled in private mode
+  }
+
+  let lastTime = performance.now();
+
+  const frameLoop = (now: number) => {
+    const dt = (now - lastTime) / 1000;
+    lastTime = now;
+
+    const inputState = input.poll();
+    controller.step(dt, inputState);
+
+    if (rendererEngine.controls) {
+      rendererEngine.controls.enabled = controller.getCameraMode() === 'orbit';
+      controller.updateCamera(rendererEngine.camera, rendererEngine.controls.target);
+      if (rendererEngine.controls.enabled) {
+        rendererEngine.controls.update();
+      }
+    } else {
+      controller.updateCamera(rendererEngine.camera);
+    }
+
+    rendererEngine.render();
+    ui?.update(controller.getHudSnapshot(backend));
+
+    requestAnimationFrame(frameLoop);
+  };
+
+  requestAnimationFrame(frameLoop);
+}
+
+void bootstrap();
