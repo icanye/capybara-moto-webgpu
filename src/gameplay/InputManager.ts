@@ -16,6 +16,7 @@ export class InputManager {
   private readonly edgeActions = {
     toggleCamera: false,
     toggleHud: false,
+    togglePause: false,
     spin360: false,
   };
   private prevGamepadButtons: boolean[] = [];
@@ -35,6 +36,10 @@ export class InputManager {
     if (this.bound || typeof window === 'undefined') return;
     window.addEventListener('keydown', this.onKeyDown);
     window.addEventListener('keyup', this.onKeyUp);
+    window.addEventListener('blur', this.onBlur);
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.bound = true;
   }
 
@@ -42,6 +47,10 @@ export class InputManager {
     if (!this.bound || typeof window === 'undefined') return;
     window.removeEventListener('keydown', this.onKeyDown);
     window.removeEventListener('keyup', this.onKeyUp);
+    window.removeEventListener('blur', this.onBlur);
+    if (typeof document !== 'undefined') {
+      document.removeEventListener('visibilitychange', this.onVisibilityChange);
+    }
     this.bound = false;
   }
 
@@ -49,7 +58,7 @@ export class InputManager {
     this.touchState = { ...this.touchState, ...partial };
   }
 
-  public triggerAction(action: 'toggleCamera' | 'toggleHud' | 'spin360'): void {
+  public triggerAction(action: 'toggleCamera' | 'toggleHud' | 'togglePause' | 'spin360'): void {
     this.edgeActions[action] = true;
   }
 
@@ -58,6 +67,7 @@ export class InputManager {
       this.keys.add(code);
       if (code === 'KeyC') this.edgeActions.toggleCamera = true;
       if (code === 'KeyH') this.edgeActions.toggleHud = true;
+      if (code === 'KeyP') this.edgeActions.togglePause = true;
       if (code === 'KeyE') this.edgeActions.spin360 = true;
     } else {
       this.keys.delete(code);
@@ -72,6 +82,7 @@ export class InputManager {
     let spin360 = this.edgeActions.spin360 || this.touchState.spin360;
     let toggleCamera = this.edgeActions.toggleCamera;
     let toggleHud = this.edgeActions.toggleHud;
+    let togglePause = this.edgeActions.togglePause;
     let activeDevice: InputState['activeDevice'] = 'keyboard';
 
     // 1. Keyboard
@@ -104,10 +115,12 @@ export class InputManager {
         const btnX = Boolean(pad.buttons[2]?.pressed);
         const btnY = Boolean(pad.buttons[3]?.pressed);
         const btnSelect = Boolean(pad.buttons[8]?.pressed);
+        const btnStart = Boolean(pad.buttons[9]?.pressed);
 
         const prevB = this.prevGamepadButtons[1] ?? false;
         const prevY = this.prevGamepadButtons[3] ?? false;
         const prevSelect = this.prevGamepadButtons[8] ?? false;
+        const prevStart = this.prevGamepadButtons[9] ?? false;
 
         if (Math.abs(filteredX) > 0.01 || rt > 0.05 || lt > 0.05 || btnA || btnB || btnX) {
           activeDevice = 'gamepad';
@@ -120,6 +133,7 @@ export class InputManager {
         if (btnB && !prevB) spin360 = true;
         if (btnY && !prevY) toggleCamera = true;
         if (btnSelect && !prevSelect) toggleHud = true;
+        if (btnStart && !prevStart) togglePause = true;
 
         this.prevGamepadButtons = pad.buttons.map((b) => Boolean(b?.pressed));
       }
@@ -146,6 +160,7 @@ export class InputManager {
     // Clear one-shot edge triggers
     this.edgeActions.toggleCamera = false;
     this.edgeActions.toggleHud = false;
+    this.edgeActions.togglePause = false;
     this.edgeActions.spin360 = false;
 
     const anyManualInput =
@@ -163,6 +178,7 @@ export class InputManager {
       spin360,
       toggleCamera,
       toggleHud,
+      togglePause,
       anyManualInput,
       activeDevice,
     };
@@ -176,6 +192,7 @@ export class InputManager {
     if (!e.repeat) {
       if (e.code === 'KeyC') this.edgeActions.toggleCamera = true;
       if (e.code === 'KeyH') this.edgeActions.toggleHud = true;
+      if (e.code === 'KeyP') this.edgeActions.togglePause = true;
       if (e.code === 'KeyE') this.edgeActions.spin360 = true;
     }
     this.keys.add(e.code);
@@ -183,5 +200,15 @@ export class InputManager {
 
   private readonly onKeyUp = (e: KeyboardEvent): void => {
     this.keys.delete(e.code);
+  };
+
+  private readonly onBlur = (): void => {
+    this.keys.clear();
+  };
+
+  private readonly onVisibilityChange = (): void => {
+    if (typeof document !== 'undefined' && document.hidden) {
+      this.keys.clear();
+    }
   };
 }

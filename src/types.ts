@@ -12,6 +12,8 @@ export type VehicleId =
 
 export type ScenePresetId = 'sunny_coast' | 'golden_sunset' | 'neon_cyber';
 
+export type MapRouteId = 'coast_loop' | 's_bay_circuit' | 'skyline_causeway';
+
 export type GameMode = 'desktop' | 'racing' | 'takedown';
 
 export type CameraMode = 'orbit' | 'chase' | 'hood' | 'cinematic';
@@ -115,6 +117,16 @@ export interface ScenePresetConfig {
   oceanColor: number;
 }
 
+export interface MapRouteConfig {
+  id: MapRouteId;
+  name: string;
+  englishName: string;
+  isDefault: boolean;
+  description: string;
+  trackWidth: number;
+  hasBridgeTowers: boolean;
+}
+
 export interface InputState {
   throttle: number; // 0..1
   brake: number; // 0..1
@@ -123,6 +135,7 @@ export interface InputState {
   spin360: boolean;
   toggleCamera: boolean;
   toggleHud: boolean;
+  togglePause?: boolean;
   anyManualInput: boolean;
   activeDevice: 'keyboard' | 'gamepad' | 'touch';
 }
@@ -197,6 +210,7 @@ export interface RacerState {
   respawnTimer: number;
   lap: number;
   checkpointIndex: number;
+  routeT?: number;
   totalProgress: number;
   finished: boolean;
   finishTime: number | null;
@@ -223,8 +237,10 @@ export interface GameHudSnapshot {
   characterId: CharacterId;
   vehicleId: VehicleId;
   scenePresetId: ScenePresetId;
+  mapRouteId: MapRouteId;
   cameraMode: CameraMode;
   hudVisible: boolean;
+  paused: boolean;
   desktopAutoPilot: boolean;
   desktopCountdownSec: number;
   speedKmh: number;
@@ -257,4 +273,5 @@ export interface GameHudSnapshot {
     isPlayer: boolean;
     color: string;
   }>;
+  routeOutline: Array<{ x: number; z: number }>;
 }

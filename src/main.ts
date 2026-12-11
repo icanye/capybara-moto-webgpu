@@ -2,6 +2,7 @@ import './style.css';
 import { CharacterFactory } from './assets/CharacterFactory';
 import { PbrTextureFactory } from './assets/PbrTextureFactory';
 import { VehicleFactory } from './assets/VehicleFactory';
+import { DEFAULT_SCENE_PRESET_ID } from './config/catalog';
 import { EnvironmentBuilder } from './engine/EnvironmentBuilder';
 import { ParticleSystem } from './engine/ParticleSystem';
 import { RendererEngine } from './engine/RendererEngine';
@@ -20,19 +21,22 @@ async function bootstrap(): Promise<void> {
     throw new Error('Missing #canvas-container or #ui-root in index.html');
   }
 
-  const pbrFactory = new PbrTextureFactory(128);
   const rendererEngine = new RendererEngine();
   const backend = await rendererEngine.init(canvasContainer);
 
+  const pbrFactory = new PbrTextureFactory(256);
+  pbrFactory.setMaxAnisotropy(rendererEngine.getMaxAnisotropy());
+
   const characterFactory = new CharacterFactory(pbrFactory);
   const vehicleFactory = new VehicleFactory(pbrFactory);
-  const environment = new EnvironmentBuilder(pbrFactory);
+  const environment = new EnvironmentBuilder(pbrFactory, rendererEngine.tslContext);
   const particles = new ParticleSystem(600);
   const audio = new AudioSynth();
   const input = new InputManager();
   const io = new AssetIOManager();
 
   environment.attachToScene(rendererEngine.scene);
+  environment.applyScenePreset(DEFAULT_SCENE_PRESET_ID);
   rendererEngine.scene.add(particles.points);
 
   let ui: StudioUI | null = null;
@@ -44,7 +48,11 @@ async function bootstrap(): Promise<void> {
     particles,
     audio,
     callbacks: {
-      onScenePresetChange: (preset) => rendererEngine.applyScenePreset(preset),
+      onScenePresetChange: (preset) => {
+        rendererEngine.applyScenePreset(preset);
+        environment.applyScenePreset(preset);
+        document.body.dataset.scene = preset;
+      },
       onFadeOverlayChange: (opacity) => {
         if (fadeOverlay) fadeOverlay.style.opacity = String(opacity);
       },
@@ -65,6 +73,12 @@ async function bootstrap(): Promise<void> {
     audio,
   });
 
+  document.body.dataset.state = 'playing';
+  document.body.dataset.scene = DEFAULT_SCENE_PRESET_ID;
+  document.body.dataset.mode = controller.getMode();
+  document.body.dataset.appRoute = controller.getMapRouteId();
+  document.body.dataset.paused = 'false';
+
   // Restore any persisted custom models from IndexedDB
   try {
     const savedAssets = await io.db.listCustomAssets();
@@ -77,13 +91,19 @@ async function bootstrap(): Promise<void> {
   }
 
   let lastTime = performance.now();
+  let elapsedSec = 0;
 
   const frameLoop = (now: number) => {
-    const dt = (now - lastTime) / 1000;
+    const dt = Math.min(Math.max((now - lastTime) / 1000, 0.001), 0.05);
     lastTime = now;
 
     const inputState = input.poll();
     controller.step(dt, inputState);
+
+    if (!controller.isPaused()) {
+      elapsedSec += dt;
+      rendererEngine.update(elapsedSec);
+    }
 
     const playerState = controller.getPlayerRig()?.state;
     if (playerState) {
@@ -92,21 +112,38 @@ async function bootstrap(): Promise<void> {
 
     if (rendererEngine.controls) {
       rendererEngine.controls.enabled = controller.getCameraMode() === 'orbit';
-      controller.updateCamera(rendererEngine.camera, rendererEngine.controls.target);
+      controller.updateCamera(rendererEngine.camera, rendererEngine.controls.target, dt);
       if (rendererEngine.controls.enabled) {
         rendererEngine.controls.update();
       }
     } else {
-      controller.updateCamera(rendererEngine.camera);
+      controller.updateCamera(rendererEngine.camera, undefined, dt);
     }
 
     rendererEngine.render();
-    ui?.update(controller.getHudSnapshot(backend));
 
-    requestAnimationFrame(frameLoop);
+    const snapshot = controller.getHudSnapshot(backend);
+    if (document.body.dataset.mode !== snapshot.mode) {
+      document.body.dataset.mode = snapshot.mode;
+    }
+    if (document.body.dataset.scene !== snapshot.scenePresetId) {
+      document.body.dataset.scene = snapshot.scenePresetId;
+    }
+    if (document.body.dataset.appRoute !== snapshot.mapRouteId) {
+      document.body.dataset.appRoute = snapshot.mapRouteId;
+    }
+    if (document.body.dataset.paused !== String(snapshot.paused)) {
+      document.body.dataset.paused = String(snapshot.paused);
+    }
+    if (playerState && typeof playerState.routeT === 'number') {
+      document.body.dataset.routeT = playerState.routeT.toFixed(4);
+    }
+    ui?.update(snapshot);
+
+    rendererEngine.scheduleNextFrame(frameLoop);
   };
 
-  requestAnimationFrame(frameLoop);
+  rendererEngine.scheduleNextFrame(frameLoop);
 }
 
 void bootstrap();

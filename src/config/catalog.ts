@@ -1,6 +1,8 @@
 import type {
   CharacterConfig,
   CharacterId,
+  MapRouteConfig,
+  MapRouteId,
   ScenePresetConfig,
   ScenePresetId,
   VehicleConfig,
@@ -10,6 +12,7 @@ import type {
 export const DEFAULT_CHARACTER_ID: CharacterId = 'capybara';
 export const DEFAULT_VEHICLE_ID: VehicleId = 'motorcycle';
 export const DEFAULT_SCENE_PRESET_ID: ScenePresetId = 'sunny_coast';
+export const DEFAULT_MAP_ROUTE_ID: MapRouteId = 'coast_loop';
 
 /** Desktop mode rotates every 180 seconds (3 minutes) */
 export const DESKTOP_ROTATION_INTERVAL_SEC = 180;
@@ -87,11 +90,11 @@ export const VEHICLES: readonly VehicleConfig[] = [
     isDefault: true,
     ridePose: 'seated',
     wheelCount: 2,
-    paintColor: 0xd91e36,
+    paintColor: 0x47c224, // Kawasaki Ninja lime-emerald racing clearcoat
     accentColor: 0xe6b84c, // inverted gold front fork
-    description: '清漆超跑涂装、倒置金色前叉、双出排气、高速压弯大倾角。',
-    seatOffset: [0, 0.92, -0.18],
-    handlebarOffset: [0, 1.08, 0.56],
+    description: '忍者风多段导流罩、双LED头灯、倒置金色前叉、编织车架、高速压弯悬架联动。',
+    seatOffset: [0, 0.9, -0.22],
+    handlebarOffset: [0, 1.06, 0.56],
     stats: {
       maxSpeed: 54,
       acceleration: 28,
@@ -286,6 +289,36 @@ export const SCENE_PRESETS: readonly ScenePresetConfig[] = [
   },
 ] as const;
 
+export const MAP_ROUTES: readonly MapRouteConfig[] = [
+  {
+    id: 'coast_loop',
+    name: '黄金环海大道',
+    englishName: 'Golden Coast Loop',
+    isDefault: true,
+    description: '经典开阔环岛滨海公路，俯瞰灯塔岬角与落日海面。',
+    trackWidth: 18,
+    hasBridgeTowers: false,
+  },
+  {
+    id: 's_bay_circuit',
+    name: '弯月海湾 S弯',
+    englishName: 'Crescent Bay S-Circuit',
+    isDefault: false,
+    description: '起伏多弯的月牙海岸线与连续高速 S 弯道，压弯体验拉满。',
+    trackWidth: 18,
+    hasBridgeTowers: false,
+  },
+  {
+    id: 'skyline_causeway',
+    name: '跨海大桥环线',
+    englishName: 'Ocean Causeway Circuit',
+    isDefault: false,
+    description: '横跨碧蓝海湾的双塔斜拉跨海长直道与半岛发卡弯。',
+    trackWidth: 19,
+    hasBridgeTowers: true,
+  },
+] as const;
+
 export function getCharacterConfig(id: CharacterId): CharacterConfig {
   const found = CHARACTERS.find((c) => c.id === id);
   return found ?? CHARACTERS[0];
@@ -299,4 +332,9 @@ export function getVehicleConfig(id: VehicleId): VehicleConfig {
 export function getScenePresetConfig(id: ScenePresetId): ScenePresetConfig {
   const found = SCENE_PRESETS.find((s) => s.id === id);
   return found ?? SCENE_PRESETS[0];
+}
+
+export function getMapRouteConfig(id: MapRouteId): MapRouteConfig {
+  const found = MAP_ROUTES.find((r) => r.id === id);
+  return found ?? MAP_ROUTES[0];
 }

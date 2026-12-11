@@ -1,5 +1,5 @@
 import * as THREE from 'three';
-import { CHARACTERS, SCENE_PRESETS, VEHICLES } from '../config/catalog';
+import { CHARACTERS, MAP_ROUTES, SCENE_PRESETS, VEHICLES } from '../config/catalog';
 import { AudioSynth } from '../gameplay/AudioSynth';
 import { GameController } from '../gameplay/GameController';
 import { InputManager } from '../gameplay/InputManager';
@@ -9,6 +9,7 @@ import {
   type CharacterId,
   type GameHudSnapshot,
   type GameMode,
+  type MapRouteId,
   type PbrChannel,
   type ScenePresetId,
   type TransformOverride,
@@ -25,8 +26,11 @@ const CHANNEL_LABELS: Record<PbrChannel, string> = {
 };
 
 /**
- * Renders the top navigation bar, character/vehicle hot-switcher, racing/takedown HUD,
- * collapsible 3D Asset Studio drawer, and mobile touch virtual joystick & action buttons.
+ * Unobtrusive editorial HUD and collapsible bottom Showcase Dock:
+ * - Zero backdrop-filter over WebGL (crisp translucent obsidian panels)
+ * - 85%+ clear 3D viewport with collapsible character/vehicle picker
+ * - Full 3D Asset Studio drawer (GLB/GLTF/OBJ/FBX + 6-channel PBR hot-swap)
+ * - Mobile touch joystick & action controls
  */
 export class StudioUI {
   private readonly root: HTMLElement;
@@ -36,9 +40,11 @@ export class StudioUI {
   private readonly audio: AudioSynth;
 
   private studioOpen = false;
+  private pickerExpanded = false;
   private activeImportSlot: 'character' | 'vehicle' = 'character';
   private scannedMaterials: ScannedMaterialEntry[] = [];
   private selectedMaterialIndex = 0;
+  private lastModeStatsHtml = '';
 
   private readonly transformBySlot: Record<'character' | 'vehicle', TransformOverride> = {
     character: { offsetX: 0, offsetY: 0, offsetZ: 0, scale: 1, rotationY: 0 },
@@ -49,6 +55,8 @@ export class StudioUI {
   private hudWrapper!: HTMLElement;
   private restoreHudBtn!: HTMLButtonElement;
   private backendBadge!: HTMLElement;
+  private pauseBtn!: HTMLButtonElement;
+  private pausedBannerEl!: HTMLElement;
   private speedValueEl!: HTMLElement;
   private nitroFillEl!: HTMLElement;
   private nitroLabelEl!: HTMLElement;
@@ -56,6 +64,8 @@ export class StudioUI {
   private bannerEl!: HTMLElement;
   private minimapCanvas!: HTMLCanvasElement;
   private studioDrawer!: HTMLElement;
+  private pickerDrawer!: HTMLElement;
+  private pickerToggleBtn!: HTMLButtonElement;
   private materialSelectEl!: HTMLSelectElement;
   private channelListEl!: HTMLElement;
   private statusToastEl!: HTMLElement;
@@ -105,79 +115,92 @@ export class StudioUI {
   public update(snapshot: GameHudSnapshot): void {
     this.hudWrapper.style.display = snapshot.hudVisible ? 'block' : 'none';
     this.restoreHudBtn.style.display = snapshot.hudVisible ? 'none' : 'inline-flex';
-    this.backendBadge.textContent = snapshot.rendererBackend;
+    this.backendBadge.textContent = snapshot.rendererBackend === 'WebGPU' ? 'WebGPU' : 'WebGL2';
     this.backendBadge.className = `badge ${snapshot.rendererBackend === 'WebGPU' ? 'badge-gpu' : 'badge-gl'}`;
+
+    this.pauseBtn.textContent = snapshot.paused ? '▶ 继续 P' : '⏸ 暂停 P';
+    this.pauseBtn.classList.toggle('active', snapshot.paused);
+    this.pausedBannerEl.classList.toggle('visible', snapshot.paused);
 
     this.speedValueEl.textContent = String(snapshot.speedKmh);
     this.nitroFillEl.style.width = `${snapshot.nitro}%`;
     this.nitroFillEl.classList.toggle('shockwave', snapshot.shockwaveActive || snapshot.shockwaveReady);
     this.nitroLabelEl.textContent = snapshot.shockwaveActive
-      ? 'SHOCKWAVE 紫喷!'
+      ? 'SHOCKWAVE 紫喷'
       : snapshot.shockwaveReady
         ? '紫喷就绪 [Space]'
         : `氮气 ${snapshot.nitro}%`;
 
-    // Mode-specific telemetry
+    // Mode-specific telemetry — only update DOM when string changes so click targets stay stable
+    let nextStatsHtml = '';
     if (snapshot.mode === 'desktop') {
       const mins = Math.floor(snapshot.desktopCountdownSec / 60);
       const secs = Math.floor(snapshot.desktopCountdownSec % 60)
         .toString()
         .padStart(2, '0');
-      this.modeStatsEl.innerHTML = `
-        <div class="stat-pill">模式: <strong>桌面巡航 (${snapshot.desktopAutoPilot ? '自动巡航' : '手动接管'})</strong></div>
-        <div class="stat-pill">下次轮换: <strong>${mins}:${secs}</strong></div>
-        <button class="mini-btn" data-action="rotate-now">立即切换组合</button>
+      nextStatsHtml = `
+        <div class="stat-item"><span class="stat-label">巡航</span><strong>${snapshot.desktopAutoPilot ? '自动' : '手动'}</strong></div>
+        <div class="stat-item"><span class="stat-label">轮换</span><strong>${mins}:${secs}</strong></div>
+        <button class="mini-btn" data-action="rotate-now">换一组</button>
       `;
     } else if (snapshot.mode === 'racing') {
       const mins = Math.floor(snapshot.remainingTimeSec / 60);
       const secs = Math.floor(snapshot.remainingTimeSec % 60)
         .toString()
         .padStart(2, '0');
-      this.modeStatsEl.innerHTML = `
-        <div class="stat-pill">名次: <strong>${snapshot.rank} / ${snapshot.totalRacers}</strong></div>
-        <div class="stat-pill">圈数: <strong>Lap ${snapshot.lap}/${snapshot.maxLaps}</strong></div>
-        <div class="stat-pill">剩余时间: <strong>${mins}:${secs}</strong></div>
-        ${snapshot.matchFinished ? '<div class="stat-pill highlight">比赛结束!</div>' : ''}
+      nextStatsHtml = `
+        <div class="stat-item"><span class="stat-label">名次</span><strong>${snapshot.rank}/${snapshot.totalRacers}</strong></div>
+        <div class="stat-item"><span class="stat-label">圈数</span><strong>${snapshot.lap}/${snapshot.maxLaps}</strong></div>
+        <div class="stat-item"><span class="stat-label">剩余</span><strong>${mins}:${secs}</strong></div>
+        ${snapshot.matchFinished ? '<div class="stat-item highlight">完赛</div>' : ''}
       `;
     } else {
       const mins = Math.floor(snapshot.remainingTimeSec / 60);
       const secs = Math.floor(snapshot.remainingTimeSec % 60)
         .toString()
         .padStart(2, '0');
-      this.modeStatsEl.innerHTML = `
-        <div class="stat-pill">排名: <strong>#${snapshot.rank}</strong></div>
-        <div class="stat-pill">击毁积分: <strong>${snapshot.score}</strong></div>
-        <div class="stat-pill">连击: <strong>x${snapshot.combo}</strong></div>
-        <div class="stat-pill">倒计时: <strong>${mins}:${secs}</strong></div>
+      nextStatsHtml = `
+        <div class="stat-item"><span class="stat-label">排名</span><strong>#${snapshot.rank}</strong></div>
+        <div class="stat-item"><span class="stat-label">击毁</span><strong>${snapshot.score}</strong></div>
+        <div class="stat-item"><span class="stat-label">连击</span><strong>x${snapshot.combo}</strong></div>
+        <div class="stat-item"><span class="stat-label">倒计时</span><strong>${mins}:${secs}</strong></div>
       `;
+    }
+
+    if (nextStatsHtml !== this.lastModeStatsHtml) {
+      this.modeStatsEl.innerHTML = nextStatsHtml;
+      this.lastModeStatsHtml = nextStatsHtml;
     }
 
     // Takedown banner
     if (snapshot.latestBanner && snapshot.mode === 'takedown') {
       const b = snapshot.latestBanner;
       const labelMap: Record<typeof b.kind, string> = {
-        SHOCKWAVE: '紫喷冲击波击毁!',
-        SPIN_360: '360° 旋风击毁!',
-        WALL_SLAM: '贴墙碾压击毁!',
-        TAKEDOWN: 'TAKEDOWN!',
+        SHOCKWAVE: '紫喷冲击波击毁',
+        SPIN_360: '360° 旋风击毁',
+        WALL_SLAM: '贴墙碾压击毁',
+        TAKEDOWN: 'TAKEDOWN',
       };
-      this.bannerEl.textContent = `${labelMap[b.kind]} ${b.attackerName} 击毁 ${b.victimName} (x${b.combo})`;
+      this.bannerEl.textContent = `${labelMap[b.kind]} · ${b.attackerName} → ${b.victimName} (x${b.combo})`;
       this.bannerEl.classList.add('visible');
     } else {
       this.bannerEl.classList.remove('visible');
     }
 
     // Active button states
-    this.root.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((btn) => {
+    this.root.querySelectorAll<HTMLButtonElement>('button[data-mode]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.mode === snapshot.mode);
     });
-    this.root.querySelectorAll<HTMLButtonElement>('[data-scene]').forEach((btn) => {
+    this.root.querySelectorAll<HTMLButtonElement>('button[data-scene]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.scene === snapshot.scenePresetId);
     });
-    this.root.querySelectorAll<HTMLButtonElement>('[data-char]').forEach((btn) => {
+    this.root.querySelectorAll<HTMLButtonElement>('button[data-route]').forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.route === snapshot.mapRouteId && snapshot.mode !== 'takedown');
+    });
+    this.root.querySelectorAll<HTMLButtonElement>('button[data-char]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.char === snapshot.characterId);
     });
-    this.root.querySelectorAll<HTMLButtonElement>('[data-veh]').forEach((btn) => {
+    this.root.querySelectorAll<HTMLButtonElement>('button[data-veh]').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.veh === snapshot.vehicleId);
     });
 
@@ -191,27 +214,85 @@ export class StudioUI {
     const h = this.minimapCanvas.height;
     ctx.clearRect(0, 0, w, h);
 
-    ctx.fillStyle = 'rgba(10, 14, 24, 0.72)';
+    ctx.fillStyle = 'rgba(10, 14, 24, 0.88)';
     ctx.fillRect(0, 0, w, h);
 
-    const scale = snapshot.mode === 'takedown' ? 0.88 : 0.42;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.22)';
-    ctx.lineWidth = 2;
-    ctx.beginPath();
     if (snapshot.mode === 'takedown') {
-      ctx.arc(w / 2, h / 2, 50, 0, Math.PI * 2);
-    } else {
-      ctx.ellipse(w / 2, h / 2, 48, 33, 0, 0, Math.PI * 2);
+      const scale = 0.78;
+      ctx.strokeStyle = 'rgba(184, 76, 255, 0.55)';
+      ctx.lineWidth = 2.5;
+      ctx.beginPath();
+      ctx.arc(w / 2, h / 2, 42, 0, Math.PI * 2);
+      ctx.stroke();
+
+      for (const pt of snapshot.minimapPoints) {
+        const px = w / 2 + pt.x * scale;
+        const py = h / 2 + pt.z * scale;
+        ctx.fillStyle = pt.isPlayer ? '#ffbe0b' : pt.color;
+        ctx.beginPath();
+        ctx.arc(px, py, pt.isPlayer ? 4.2 : 3.0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      return;
     }
+
+    const outline = snapshot.routeOutline;
+    if (!outline || outline.length < 3) return;
+
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minZ = Infinity;
+    let maxZ = -Infinity;
+    for (const p of outline) {
+      if (p.x < minX) minX = p.x;
+      if (p.x > maxX) maxX = p.x;
+      if (p.z < minZ) minZ = p.z;
+      if (p.z > maxZ) maxZ = p.z;
+    }
+    const spanX = Math.max(1, maxX - minX);
+    const spanZ = Math.max(1, maxZ - minZ);
+    const pad = 13;
+    const scale = Math.min((w - pad * 2) / spanX, (h - pad * 2) / spanZ);
+    const cx = (minX + maxX) * 0.5;
+    const cz = (minZ + maxZ) * 0.5;
+    const mapX = (x: number) => w * 0.5 + (x - cx) * scale;
+    const mapY = (z: number) => h * 0.5 + (z - cz) * scale;
+
+    // Road casing
+    ctx.strokeStyle = 'rgba(255, 255, 255, 0.36)';
+    ctx.lineWidth = 4.2;
+    ctx.lineJoin = 'round';
+    ctx.beginPath();
+    outline.forEach((p, idx) => {
+      if (idx === 0) ctx.moveTo(mapX(p.x), mapY(p.z));
+      else ctx.lineTo(mapX(p.x), mapY(p.z));
+    });
+    ctx.closePath();
     ctx.stroke();
 
+    // Inner road centerline
+    ctx.strokeStyle = 'rgba(56, 214, 245, 0.45)';
+    ctx.lineWidth = 1.2;
+    ctx.stroke();
+
+    // Start marker dot
+    ctx.fillStyle = '#ffffff';
+    ctx.beginPath();
+    ctx.arc(mapX(outline[0].x), mapY(outline[0].z), 2.2, 0, Math.PI * 2);
+    ctx.fill();
+
     for (const pt of snapshot.minimapPoints) {
-      const px = w / 2 + pt.x * scale;
-      const py = h / 2 + pt.z * scale;
+      const px = mapX(pt.x);
+      const py = mapY(pt.z);
       ctx.fillStyle = pt.isPlayer ? '#ffbe0b' : pt.color;
       ctx.beginPath();
-      ctx.arc(px, py, pt.isPlayer ? 4.5 : 3.2, 0, Math.PI * 2);
+      ctx.arc(px, py, pt.isPlayer ? 4.4 : 3.0, 0, Math.PI * 2);
       ctx.fill();
+      if (pt.isPlayer) {
+        ctx.strokeStyle = '#ffffff';
+        ctx.lineWidth = 1.2;
+        ctx.stroke();
+      }
     }
   }
 
@@ -219,59 +300,45 @@ export class StudioUI {
     this.root.innerHTML = `
       <button id="restore-hud-btn" class="floating-restore-btn" style="display:none">显示 HUD (H)</button>
       <div id="hud-wrapper" class="hud-wrapper">
-        <header class="top-bar glass">
+        <header class="top-bar surface-panel">
           <div class="brand">
             <span class="brand-title">水豚骑摩托车 3D</span>
-            <span id="backend-badge" class="badge">WebGPU</span>
+            <span id="backend-badge" class="badge badge-gl">WebGL2</span>
           </div>
-          <nav class="mode-tabs">
-            <button data-mode="desktop" class="tab-btn active">桌面巡航</button>
-            <button data-mode="racing" class="tab-btn">竞速 3圈</button>
-            <button data-mode="takedown" class="tab-btn">撞击擂台 5分钟</button>
+          <nav class="segmented-group" aria-label="游戏模式">
+            <button data-mode="desktop" class="seg-btn active">桌面巡航</button>
+            <button data-mode="racing" class="seg-btn">竞速 3圈</button>
+            <button data-mode="takedown" class="seg-btn">撞击擂台 5分钟</button>
           </nav>
-          <div class="scene-tabs">
+          <div class="segmented-group" aria-label="场景氛围">
             ${SCENE_PRESETS.map(
-              (s) => `<button data-scene="${s.id}" class="pill-btn">${s.name}</button>`
+              (s) => `<button data-scene="${s.id}" class="seg-btn">${s.name}</button>`
             ).join('')}
           </div>
           <div class="top-actions">
-            <button id="btn-camera" class="icon-btn" title="切换视角 (C)">视角 C</button>
-            <button id="btn-mute" class="icon-btn" title="静音切换">音效</button>
-            <button id="btn-studio" class="icon-btn accent">资产工作室</button>
-            <button id="btn-hide-hud" class="icon-btn" title="隐藏 HUD (H)">隐藏</button>
+            <button id="btn-pause" class="action-btn" title="暂停 / 继续 (P)">⏸ 暂停 P</button>
+            <button id="btn-camera" class="action-btn" title="切换视角 (C)">视角 C</button>
+            <button id="btn-mute" class="action-btn" title="静音切换">音效</button>
+            <button id="btn-studio" class="action-btn accent">资产工作室</button>
+            <button id="btn-hide-hud" class="action-btn" title="隐藏 HUD (H)">隐藏</button>
           </div>
         </header>
 
+        <div id="paused-banner" class="paused-banner">已暂停 · 可拖拽镜头 360° 自由观察 · 按 P 继续</div>
         <div id="takedown-banner" class="takedown-banner"></div>
         <div id="status-toast" class="status-toast"></div>
 
-        <aside class="quick-panel glass">
-          <div class="panel-title">主角 (保留真实体型差)</div>
-          <div class="chip-grid">
-            ${CHARACTERS.map(
-              (c) =>
-                `<button data-char="${c.id}" class="chip-btn">${c.name} <small>${c.sizeMultiplier.toFixed(2)}x</small></button>`
-            ).join('')}
-          </div>
-          <div class="panel-title" style="margin-top:10px">交通工具</div>
-          <div class="chip-grid">
-            ${VEHICLES.map(
-              (v) => `<button data-veh="${v.id}" class="chip-btn">${v.name}</button>`
-            ).join('')}
-          </div>
-        </aside>
-
-        <aside id="studio-drawer" class="studio-drawer glass">
+        <aside id="studio-drawer" class="studio-drawer surface-panel">
           <div class="drawer-header">
-            <h3>3D 资产工作室 (I/O + 6通道PBR)</h3>
-            <button id="btn-close-studio" class="icon-btn">✕</button>
+            <h3>3D 资产工作室 (I/O · 6通道 PBR)</h3>
+            <button id="btn-close-studio" class="action-btn">✕</button>
           </div>
 
           <section class="drawer-section">
             <div class="section-label">1. 导入模型 (.glb / .gltf / .obj / .fbx)</div>
             <div class="slot-toggle">
-              <button data-slot="character" class="pill-btn active">替换角色槽位</button>
-              <button data-slot="vehicle" class="pill-btn">替换载具槽位</button>
+              <button data-slot="character" class="seg-btn active">替换角色槽位</button>
+              <button data-slot="vehicle" class="seg-btn">替换载具槽位</button>
             </div>
             <label class="dropzone" id="model-dropzone">
               <input id="model-file-input" type="file" accept=".glb,.gltf,.obj,.fbx" hidden />
@@ -305,18 +372,54 @@ export class StudioUI {
         </aside>
 
         <footer class="bottom-hud">
-          <div class="telemetry-card glass">
-            <div class="speed-box">
-              <span id="speed-value">0</span>
-              <small>KM/H</small>
+          <div class="dock-column">
+            <div id="picker-drawer" class="picker-drawer surface-panel">
+              <div class="picker-row">
+                <span class="picker-label">主角</span>
+                <div class="chip-row">
+                  ${CHARACTERS.map(
+                    (c) =>
+                      `<button data-char="${c.id}" class="chip-btn">${c.name} <small>${c.sizeMultiplier.toFixed(2)}x</small></button>`
+                  ).join('')}
+                </div>
+              </div>
+              <div class="picker-row">
+                <span class="picker-label">载具</span>
+                <div class="chip-row">
+                  ${VEHICLES.map(
+                    (v) => `<button data-veh="${v.id}" class="chip-btn">${v.name}</button>`
+                  ).join('')}
+                </div>
+              </div>
             </div>
-            <div class="nitro-wrap">
-              <div id="nitro-label" class="nitro-label">氮气 0%</div>
-              <div class="nitro-track"><div id="nitro-fill" class="nitro-fill"></div></div>
+
+            <div class="telemetry-bar surface-panel">
+              <div class="speed-box">
+                <span id="speed-value">0</span>
+                <small>KM/H</small>
+              </div>
+              <div class="divider-v"></div>
+              <div class="nitro-wrap">
+                <div id="nitro-label" class="nitro-label">氮气 0%</div>
+                <div class="nitro-track"><div id="nitro-fill" class="nitro-fill"></div></div>
+              </div>
+              <div class="divider-v"></div>
+              <div id="mode-stats" class="mode-stats"></div>
+              <div class="divider-v"></div>
+              <button id="btn-toggle-picker" class="action-btn picker-toggle">▴ 角色与载具</button>
             </div>
-            <div id="mode-stats" class="mode-stats"></div>
           </div>
-          <canvas id="minimap-canvas" class="minimap glass" width="128" height="128"></canvas>
+
+          <div class="minimap-cluster">
+            <div class="route-switcher surface-panel" aria-label="环岛路线切换">
+              <span class="route-title">环岛路线</span>
+              ${MAP_ROUTES.map(
+                (r) =>
+                  `<button data-route="${r.id}" class="route-btn" title="${r.description}">${r.name}</button>`
+              ).join('')}
+            </div>
+            <canvas id="minimap-canvas" class="minimap surface-panel" width="108" height="108"></canvas>
+          </div>
         </footer>
 
         <div class="touch-controls">
@@ -334,6 +437,8 @@ export class StudioUI {
     this.hudWrapper = this.root.querySelector('#hud-wrapper')!;
     this.restoreHudBtn = this.root.querySelector('#restore-hud-btn')!;
     this.backendBadge = this.root.querySelector('#backend-badge')!;
+    this.pauseBtn = this.root.querySelector('#btn-pause')!;
+    this.pausedBannerEl = this.root.querySelector('#paused-banner')!;
     this.speedValueEl = this.root.querySelector('#speed-value')!;
     this.nitroFillEl = this.root.querySelector('#nitro-fill')!;
     this.nitroLabelEl = this.root.querySelector('#nitro-label')!;
@@ -341,6 +446,8 @@ export class StudioUI {
     this.bannerEl = this.root.querySelector('#takedown-banner')!;
     this.minimapCanvas = this.root.querySelector('#minimap-canvas')!;
     this.studioDrawer = this.root.querySelector('#studio-drawer')!;
+    this.pickerDrawer = this.root.querySelector('#picker-drawer')!;
+    this.pickerToggleBtn = this.root.querySelector('#btn-toggle-picker')!;
     this.materialSelectEl = this.root.querySelector('#material-select')!;
     this.channelListEl = this.root.querySelector('#channel-list')!;
     this.statusToastEl = this.root.querySelector('#status-toast')!;
@@ -354,37 +461,46 @@ export class StudioUI {
       if (!target) return;
       this.audio.unlock();
 
-      const modeBtn = target.closest<HTMLButtonElement>('[data-mode]');
+      const modeBtn = target.closest<HTMLButtonElement>('button[data-mode]');
       if (modeBtn?.dataset.mode) {
         this.controller.setMode(modeBtn.dataset.mode as GameMode);
         this.refreshMaterialList();
         return;
       }
 
-      const sceneBtn = target.closest<HTMLButtonElement>('[data-scene]');
+      const sceneBtn = target.closest<HTMLButtonElement>('button[data-scene]');
       if (sceneBtn?.dataset.scene) {
         this.controller.setScenePreset(sceneBtn.dataset.scene as ScenePresetId);
         return;
       }
 
-      const charBtn = target.closest<HTMLButtonElement>('[data-char]');
+      const routeBtn = target.closest<HTMLButtonElement>('button[data-route]');
+      if (routeBtn?.dataset.route) {
+        const routeId = routeBtn.dataset.route as MapRouteId;
+        this.controller.setMapRoute(routeId);
+        const routeCfg = MAP_ROUTES.find((r) => r.id === routeId);
+        this.showToast(`已切换路线: ${routeCfg?.name ?? routeId}`);
+        return;
+      }
+
+      const charBtn = target.closest<HTMLButtonElement>('button[data-char]');
       if (charBtn?.dataset.char) {
         this.controller.setPlayerCharacter(charBtn.dataset.char as CharacterId, true);
         this.refreshMaterialList();
         return;
       }
 
-      const vehBtn = target.closest<HTMLButtonElement>('[data-veh]');
+      const vehBtn = target.closest<HTMLButtonElement>('button[data-veh]');
       if (vehBtn?.dataset.veh) {
         this.controller.setPlayerVehicle(vehBtn.dataset.veh as VehicleId, true);
         this.refreshMaterialList();
         return;
       }
 
-      const slotBtn = target.closest<HTMLButtonElement>('[data-slot]');
+      const slotBtn = target.closest<HTMLButtonElement>('button[data-slot]');
       if (slotBtn?.dataset.slot) {
         this.activeImportSlot = slotBtn.dataset.slot as 'character' | 'vehicle';
-        this.root.querySelectorAll('[data-slot]').forEach((b) =>
+        this.root.querySelectorAll('button[data-slot]').forEach((b) =>
           b.classList.toggle('active', b === slotBtn)
         );
         this.syncSlidersFromSlot();
@@ -396,9 +512,27 @@ export class StudioUI {
       }
     });
 
+    this.pauseBtn.addEventListener('click', () => {
+      const paused = this.controller.togglePause();
+      this.showToast(paused ? '已暂停 — 可自由旋转镜头观察' : '已继续巡航');
+    });
+
+    this.pickerToggleBtn.addEventListener('click', () => {
+      this.pickerExpanded = !this.pickerExpanded;
+      this.pickerDrawer.classList.toggle('open', this.pickerExpanded);
+      this.pickerToggleBtn.classList.toggle('active', this.pickerExpanded);
+      this.pickerToggleBtn.textContent = this.pickerExpanded ? '▾ 收起选配' : '▴ 角色与载具';
+    });
+
     this.root.querySelector('#btn-camera')?.addEventListener('click', () => {
       const mode = this.controller.cycleCameraMode();
-      this.showToast(`视角已切换为: ${mode}`);
+      const labels: Record<string, string> = {
+        orbit: '自由环绕',
+        chase: '动态追尾',
+        hood: '第一人称',
+        cinematic: '电影运镜',
+      };
+      this.showToast(`视角: ${labels[mode] ?? mode}`);
     });
 
     this.root.querySelector('#btn-mute')?.addEventListener('click', (e) => {
@@ -514,7 +648,7 @@ export class StudioUI {
         root: rig.root,
         characterId: rig.state.characterId,
         vehicleId: rig.state.vehicleId,
-        scenePresetId: this.controller.getHudSnapshot('WebGPU').scenePresetId,
+        scenePresetId: this.controller.getHudSnapshot('WebGL2').scenePresetId,
       });
       AssetIOManager.triggerBrowserDownload(
         new Blob([JSON.stringify(manifest, null, 2)], { type: 'application/json' }),
@@ -618,7 +752,7 @@ export class StudioUI {
       knob.style.transform = `translate(${dx}px, ${dy}px)`;
 
       const normX = dx / maxR;
-      const normY = -dy / maxR; // up is positive throttle
+      const normY = -dy / maxR;
       this.input.setTouchInput({
         steer: normX,
         throttle: Math.max(0, normY),

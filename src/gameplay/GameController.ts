@@ -4,6 +4,7 @@ import { VehicleFactory } from '../assets/VehicleFactory';
 import {
   CHARACTERS,
   DEFAULT_CHARACTER_ID,
+  DEFAULT_MAP_ROUTE_ID,
   DEFAULT_SCENE_PRESET_ID,
   DEFAULT_VEHICLE_ID,
   DESKTOP_ROTATION_INTERVAL_SEC,
@@ -16,12 +17,14 @@ import {
 } from '../config/catalog';
 import { EnvironmentBuilder } from '../engine/EnvironmentBuilder';
 import { ParticleSystem } from '../engine/ParticleSystem';
+import { computePurePursuitSteer, findClosestRouteT } from '../engine/routeMath';
 import type {
   CameraMode,
   CharacterId,
   GameHudSnapshot,
   GameMode,
   InputState,
+  MapRouteId,
   RacerState,
   ScenePresetId,
   TakedownBannerEvent,
@@ -57,10 +60,12 @@ export class GameController {
   private mode: GameMode = 'desktop';
   private cameraMode: CameraMode = 'orbit';
   private hudVisible = true;
+  private paused = false;
 
   private playerCharacterId: CharacterId = DEFAULT_CHARACTER_ID;
   private playerVehicleId: VehicleId = DEFAULT_VEHICLE_ID;
   private scenePresetId: ScenePresetId = DEFAULT_SCENE_PRESET_ID;
+  private mapRouteId: MapRouteId = DEFAULT_MAP_ROUTE_ID;
 
   // Desktop showcase auto-rotation & fade state machine
   private desktopAutoPilot = true;
@@ -79,6 +84,9 @@ export class GameController {
   private cameraShakeIntensity = 0;
   private cameraNeedsSnap = true;
   private lastOrbitPlayerPos = new THREE.Vector3();
+  private lastOrbitPlayerHeading = 0;
+  private readonly _camDesired = new THREE.Vector3();
+  private readonly _camLookAt = new THREE.Vector3();
   private latestBanner: TakedownBannerEvent | null = null;
 
   // Optional custom imported meshes for player slot
@@ -145,10 +153,47 @@ export class GameController {
     this.hudVisible = visible;
   }
 
+  public isPaused(): boolean {
+    return this.paused;
+  }
+
+  public setPaused(paused: boolean): void {
+    this.paused = paused;
+    if (paused) {
+      this.audio.updateEngine(0, false);
+    }
+  }
+
+  public togglePause(): boolean {
+    this.setPaused(!this.paused);
+    return this.paused;
+  }
+
+  public getMapRouteId(): MapRouteId {
+    return this.mapRouteId;
+  }
+
+  public setMapRoute(id: MapRouteId): void {
+    this.mapRouteId = id;
+    this.environment.setMapRoute(id);
+    if (this.mode === 'takedown') {
+      // Switching island routes exits arena into coastal desktop cruise
+      this.setMode('desktop');
+      return;
+    }
+    this.matchTimeSec = 0;
+    this.matchFinished = false;
+    this.rebuildRacers();
+    this.cameraNeedsSnap = true;
+  }
+
   public cycleCameraMode(): CameraMode {
     const order: CameraMode[] = ['orbit', 'chase', 'hood', 'cinematic'];
     const idx = order.indexOf(this.cameraMode);
     this.cameraMode = order[(idx + 1) % order.length];
+    if (this.cameraMode === 'orbit') {
+      this.cameraNeedsSnap = true;
+    }
     return this.cameraMode;
   }
 
@@ -242,13 +287,21 @@ export class GameController {
 
   public step(rawDt: number, input: InputState): void {
     const dt = Math.min(Math.max(rawDt, 0.001), 0.05);
-    this.elapsedTimeSec += dt;
 
+    if (input.togglePause) this.togglePause();
     if (input.toggleCamera) this.cycleCameraMode();
     if (input.toggleHud) this.hudVisible = !this.hudVisible;
 
-    // Fade-Out -> Swap -> Fade-In transition update
+    // Fade-Out -> Swap -> Fade-In transition always finishes cleanly
     this.updateFadeTransition(dt);
+
+    // Pause freezes simulation, timers, and animations while keeping OrbitControls active
+    if (this.paused) {
+      this.audio.updateEngine(0, false);
+      return;
+    }
+
+    this.elapsedTimeSec += dt;
 
     // Asphalt Hitstop slow-motion impact freeze
     let simDt = dt;
@@ -300,77 +353,114 @@ export class GameController {
     }
   }
 
-  public updateCamera(camera: THREE.PerspectiveCamera, orbitTarget?: THREE.Vector3): void {
+  public updateCamera(
+    camera: THREE.PerspectiveCamera,
+    orbitTarget?: THREE.Vector3,
+    dt = 0.016
+  ): void {
     const player = this.rigs[0]?.state;
     if (!player) return;
 
+    const clampedDt = Math.min(Math.max(dt, 0.001), 0.05);
     const shakeX = (Math.random() - 0.5) * this.cameraShakeIntensity;
     const shakeY = (Math.random() - 0.5) * this.cameraShakeIntensity;
 
-    if (this.cameraMode === 'orbit') {
-      const forwardX = Math.sin(player.heading);
-      const forwardZ = Math.cos(player.heading);
-      const rightX = Math.cos(player.heading);
-      const rightZ = -Math.sin(player.heading);
-
-      if (this.cameraNeedsSnap) {
-        // Place camera at a heroic 3/4 front-side showcase angle right beside Capybara + Motorcycle
-        camera.position.set(
-          player.x + forwardX * 4.2 + rightX * 3.8,
-          player.y + 2.35,
-          player.z + forwardZ * 4.2 + rightZ * 3.8
-        );
-        if (orbitTarget) {
-          orbitTarget.set(player.x, player.y + 1.1, player.z);
-        }
-        camera.lookAt(player.x, player.y + 1.1, player.z);
-        this.lastOrbitPlayerPos.set(player.x, player.y, player.z);
-        this.cameraNeedsSnap = false;
-        return;
-      }
-
-      // Translate camera along with the cruising rider so user can orbit 360° smoothly
-      const dx = player.x - this.lastOrbitPlayerPos.x;
-      const dz = player.z - this.lastOrbitPlayerPos.z;
-      camera.position.x += dx;
-      camera.position.z += dz;
-      this.lastOrbitPlayerPos.set(player.x, player.y, player.z);
-
-      if (orbitTarget) {
-        orbitTarget.set(player.x, player.y + 1.1, player.z);
-      }
-      return;
+    // Subtle speed/shockwave dynamic FOV boost
+    const targetFov = player.shockwaveActive ? 61 : Math.abs(player.speed) > 26 ? 56 : 52;
+    if (Math.abs(camera.fov - targetFov) > 0.05) {
+      camera.fov += (targetFov - camera.fov) * (1 - Math.exp(-5 * clampedDt));
+      camera.updateProjectionMatrix();
     }
 
     const forwardX = Math.sin(player.heading);
     const forwardZ = Math.cos(player.heading);
+    const rightX = Math.cos(player.heading);
+    const rightZ = -Math.sin(player.heading);
+
+    if (this.cameraMode === 'orbit') {
+      if (this.cameraNeedsSnap) {
+        // Place camera on the unobstructed INLAND 3/4 front side (-rightX)
+        // looking across the sculpted rider & vehicle toward the coastal seawall,
+        // shimmering ocean sun-path, and glowing horizon.
+        const sideOffset = this.mode === 'takedown' ? -5.0 : -4.45;
+        const frontOffset = this.mode === 'takedown' ? 3.4 : 2.85;
+        camera.position.set(
+          player.x + forwardX * frontOffset + rightX * sideOffset,
+          player.y + 1.82,
+          player.z + forwardZ * frontOffset + rightZ * sideOffset
+        );
+        const lookX = player.x + forwardX * 0.35;
+        const lookY = player.y + 1.02;
+        const lookZ = player.z + forwardZ * 0.35;
+        if (orbitTarget) {
+          orbitTarget.set(lookX, lookY, lookZ);
+        }
+        camera.lookAt(lookX, lookY, lookZ);
+        this.lastOrbitPlayerPos.set(player.x, player.y, player.z);
+        this.lastOrbitPlayerHeading = player.heading;
+        this.cameraNeedsSnap = false;
+        return;
+      }
+
+      // Translate camera smoothly along with the cruising rider AND gently rotate
+      // the orbit offset with road curvature so the camera rides alongside on the
+      // unobstructed inland side around the entire island loop while still allowing
+      // 360° free OrbitControls inspection at any time.
+      const dx = player.x - this.lastOrbitPlayerPos.x;
+      const dz = player.z - this.lastOrbitPlayerPos.z;
+      let dHeading = player.heading - this.lastOrbitPlayerHeading;
+      while (dHeading > Math.PI) dHeading -= Math.PI * 2;
+      while (dHeading < -Math.PI) dHeading += Math.PI * 2;
+
+      const relX = camera.position.x - this.lastOrbitPlayerPos.x;
+      const relZ = camera.position.z - this.lastOrbitPlayerPos.z;
+      if (!this.paused && Math.abs(dHeading) > 1e-5 && Math.abs(dHeading) < 0.5) {
+        const cosH = Math.cos(dHeading);
+        const sinH = Math.sin(dHeading);
+        camera.position.x = player.x + (relX * cosH + relZ * sinH);
+        camera.position.z = player.z + (-relX * sinH + relZ * cosH);
+      } else {
+        camera.position.x += dx;
+        camera.position.z += dz;
+      }
+      this.lastOrbitPlayerPos.set(player.x, player.y, player.z);
+      this.lastOrbitPlayerHeading = player.heading;
+
+      if (orbitTarget) {
+        orbitTarget.set(player.x + forwardX * 0.35, player.y + 1.02, player.z + forwardZ * 0.35);
+      }
+      return;
+    }
 
     if (this.cameraMode === 'chase') {
-      const dist = player.shockwaveActive ? 8.8 : 7.4;
-      const height = 3.2;
-      const desiredPos = new THREE.Vector3(
+      const dist = player.shockwaveActive ? 8.1 : 6.7;
+      const height = 2.75;
+      this._camDesired.set(
         player.x - forwardX * dist + shakeX,
         player.y + height + shakeY,
         player.z - forwardZ * dist
       );
-      camera.position.lerp(desiredPos, 0.12);
-      camera.lookAt(player.x + forwardX * 6, player.y + 1.1, player.z + forwardZ * 6);
+      const damp = 1 - Math.exp(-7.5 * clampedDt);
+      camera.position.lerp(this._camDesired, damp);
+      this._camLookAt.set(player.x + forwardX * 7.5, player.y + 1.15, player.z + forwardZ * 7.5);
+      camera.lookAt(this._camLookAt);
     } else if (this.cameraMode === 'hood') {
       camera.position.set(
-        player.x + forwardX * 0.45 + shakeX * 0.3,
-        player.y + 1.65 + shakeY * 0.3,
-        player.z + forwardZ * 0.45
+        player.x + forwardX * 0.48 + shakeX * 0.3,
+        player.y + 1.58 + shakeY * 0.3,
+        player.z + forwardZ * 0.48
       );
-      camera.lookAt(player.x + forwardX * 25, player.y + 1.3, player.z + forwardZ * 25);
+      camera.lookAt(player.x + forwardX * 26, player.y + 1.25, player.z + forwardZ * 26);
     } else {
-      // Cinematic sweeping angle
-      const angle = this.elapsedTimeSec * 0.35;
-      const desiredPos = new THREE.Vector3(
-        player.x + Math.cos(angle) * 7.5 + shakeX,
-        player.y + 2.8 + Math.sin(angle * 0.7) * 0.8 + shakeY,
-        player.z + Math.sin(angle) * 7.5
+      // Sweeping low coastal cinematography camera
+      const angle = this.elapsedTimeSec * 0.32;
+      this._camDesired.set(
+        player.x + Math.cos(angle) * 6.8 + shakeX,
+        player.y + 2.35 + Math.sin(angle * 0.7) * 0.65 + shakeY,
+        player.z + Math.sin(angle) * 6.8
       );
-      camera.position.lerp(desiredPos, 0.08);
+      const damp = 1 - Math.exp(-4.5 * clampedDt);
+      camera.position.lerp(this._camDesired, damp);
       camera.lookAt(player.x, player.y + 1.0, player.z);
     }
   }
@@ -393,8 +483,10 @@ export class GameController {
       characterId: this.playerCharacterId,
       vehicleId: this.playerVehicleId,
       scenePresetId: this.scenePresetId,
+      mapRouteId: this.mapRouteId,
       cameraMode: this.cameraMode,
       hudVisible: this.hudVisible,
+      paused: this.paused,
       desktopAutoPilot: this.desktopAutoPilot,
       desktopCountdownSec: Math.max(0, DESKTOP_ROTATION_INTERVAL_SEC - this.desktopRotationTimer),
       speedKmh: Math.round(Math.abs(player?.speed ?? 0) * 3.6),
@@ -419,6 +511,7 @@ export class GameController {
         isPlayer: r.state.isPlayer,
         color: MINIMAP_COLORS[i % MINIMAP_COLORS.length],
       })),
+      routeOutline: this.environment.getRouteOutline(),
     };
   }
 
@@ -469,7 +562,7 @@ export class GameController {
         }
       }
       if (this.desktopAutoPilot) {
-        const aiInput = this.computeTrackAIInput(player, 0.52);
+        const aiInput = this.computeTrackAIInput(player, 0.48);
         this.applyVehiclePhysics(player, dt, aiInput);
       } else {
         this.applyVehiclePhysics(player, dt, input);
@@ -477,6 +570,7 @@ export class GameController {
     }
 
     this.constrainToTrack(player);
+    this.updateTrackCheckpoints(player);
   }
 
   private updateRacingMode(dt: number, input: InputState): void {
@@ -617,31 +711,35 @@ export class GameController {
   }
 
   private computeTrackAIInput(s: RacerState, paceRatio: number): InputState {
-    const waypoints = this.environment.waypoints;
-    const nextIdx = (s.checkpointIndex + 1) % waypoints.length;
-    const wp = waypoints[nextIdx];
+    const laneOffset = this.mode === 'desktop' ? 1.6 : s.aiTargetOffset;
+    const lookaheadT = this.mode === 'desktop' ? 0.036 : 0.042;
+    const pursuit = computePurePursuitSteer(
+      this.mapRouteId,
+      s.x,
+      s.z,
+      s.heading,
+      laneOffset,
+      lookaheadT,
+      s.routeT
+    );
+    s.routeT = pursuit.closestT;
 
-    const targetX = wp.x + Math.cos(wp.heading) * s.aiTargetOffset;
-    const targetZ = wp.z - Math.sin(wp.heading) * s.aiTargetOffset;
-
-    const desiredHeading = Math.atan2(targetX - s.x, targetZ - s.z);
-    let diff = desiredHeading - s.heading;
-    while (diff > Math.PI) diff -= Math.PI * 2;
-    while (diff < -Math.PI) diff += Math.PI * 2;
-
-    const steer = Math.max(-1, Math.min(1, -diff * 1.8));
-    const maxTarget = getVehicleConfig(s.vehicleId).stats.maxSpeed * paceRatio;
-    const throttle = s.speed < maxTarget ? 1 : 0.25;
-    const nitro = this.mode === 'racing' && s.nitro > 80 && Math.abs(diff) < 0.22;
+    const cornerSlowdown = Math.max(0.68, 1 - Math.abs(pursuit.headingError) * 0.45);
+    const maxTarget = getVehicleConfig(s.vehicleId).stats.maxSpeed * paceRatio * cornerSlowdown;
+    const throttle = s.speed < maxTarget ? 1 : 0.18;
+    const brake = s.speed > maxTarget * 1.18 ? 0.45 : 0;
+    const nitro =
+      this.mode === 'racing' && s.nitro > 80 && Math.abs(pursuit.headingError) < 0.22;
 
     return {
       throttle,
-      brake: 0,
-      steer,
+      brake,
+      steer: pursuit.steer,
       nitro,
       spin360: false,
       toggleCamera: false,
       toggleHud: false,
+      togglePause: false,
       anyManualInput: false,
       activeDevice: 'keyboard',
     };
@@ -696,21 +794,27 @@ export class GameController {
   }
 
   private constrainToTrack(s: RacerState): void {
-    // Keep vehicle smoothly bounded near coastal circuit centerline
-    const angle = Math.atan2(s.z / this.environment.trackRadiusZ, s.x / this.environment.trackRadiusX);
-    const t = ((angle / (Math.PI * 2)) % 1 + 1) % 1;
-    const center = this.environment.getTrackPoint(t);
+    // Spline-exact boundary constraint for all 3 coastal island circuits (including S-curves)
+    const closest = findClosestRouteT(this.mapRouteId, s.x, s.z, s.routeT);
+    s.routeT = closest.t;
+    const center = closest.point;
     const dx = s.x - center.x;
     const dz = s.z - center.z;
     const dist = Math.hypot(dx, dz);
-    const maxOffset = this.environment.trackWidth * 0.48;
+    const maxOffset = this.environment.trackWidth * 0.46;
 
     if (dist > maxOffset && dist > 0.001) {
       const scale = maxOffset / dist;
       s.x = center.x + dx * scale;
       s.z = center.z + dz * scale;
-      s.speed *= 0.88;
-      if (s.isPlayer) this.audio.playCollision(0.4);
+      // Gently align speed along road tangent on curb brush instead of stalling
+      const tx = Math.sin(center.heading);
+      const tz = Math.cos(center.heading);
+      const forwardDot = s.vx * tx + s.vz * tz;
+      s.vx = tx * forwardDot * 0.92;
+      s.vz = tz * forwardDot * 0.92;
+      s.speed *= 0.9;
+      if (s.isPlayer) this.audio.playCollision(0.35);
     }
   }
 
@@ -971,6 +1075,7 @@ export class GameController {
       let x = 0;
       let z = 0;
       let heading = 0;
+      let initialRouteT = 0;
 
       if (this.mode === 'takedown') {
         const angle = (i / count) * Math.PI * 2;
@@ -978,14 +1083,16 @@ export class GameController {
         z = Math.sin(angle) * 28;
         heading = Math.atan2(-x, -z);
       } else {
-        const t = 1 - i * 0.012;
+        const t = ((1 - i * 0.012) % 1 + 1) % 1;
+        initialRouteT = t;
         const pt = this.environment.getTrackPoint(t);
-        const lateral = (i % 2 === 0 ? -1 : 1) * 3.2;
+        const lateral = this.mode === 'desktop' ? 1.6 : (i % 2 === 0 ? -1 : 1) * 3.2;
         x = pt.x + Math.cos(pt.heading) * lateral;
         z = pt.z - Math.sin(pt.heading) * lateral;
         heading = pt.heading;
       }
 
+      const initSpeed = this.mode === 'desktop' ? 16 : 0;
       const state: RacerState = {
         id: isPlayer ? 'player' : `ai_${i}`,
         name: isPlayer ? '玩家 (YOU)' : AI_NAMES[(i - 1) % AI_NAMES.length],
@@ -995,10 +1102,10 @@ export class GameController {
         x,
         y: 0,
         z,
-        vx: 0,
-        vz: 0,
+        vx: Math.sin(heading) * initSpeed,
+        vz: Math.cos(heading) * initSpeed,
         heading,
-        speed: this.mode === 'desktop' ? 18 : 0,
+        speed: initSpeed,
         leanAngle: 0,
         nitro: this.mode === 'takedown' ? 50 : 25,
         shockwaveActive: false,
@@ -1009,6 +1116,7 @@ export class GameController {
         respawnTimer: 0,
         lap: 0,
         checkpointIndex: 0,
+        routeT: initialRouteT,
         totalProgress: 0,
         finished: false,
         finishTime: null,
